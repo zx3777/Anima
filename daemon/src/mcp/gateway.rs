@@ -454,7 +454,11 @@ async fn api_snapshot_turn_summary_handler(
     if let Err((code, msg)) = check_security(&state, &headers, query.token.as_deref()) {
         return (code, msg).into_response();
     }
-    match state.ctx.snapshots.set_turn_summary(&turn_id, &body.summary) {
+    match state
+        .ctx
+        .snapshots
+        .set_turn_summary(&turn_id, &body.summary)
+    {
         Ok(updated) => Json(json!({ "ok": true, "updated": updated })).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,

@@ -1331,12 +1331,7 @@ pub async fn delete_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         let snap_suffix = if let Some(b) = before_bytes.as_deref() {
             let snap_cfg = ctx.config_snapshot().snapshots;
             ctx.snapshots
-                .record_delete_file_with_turn(
-                    &snap_cfg,
-                    &resolved,
-                    b,
-                    ctx.current_turn.as_ref(),
-                )
+                .record_delete_file_with_turn(&snap_cfg, &resolved, b, ctx.current_turn.as_ref())
                 .map(|r| format!(" [snapshot: {}]", r.id))
                 .unwrap_or_default()
         } else {
@@ -1354,12 +1349,7 @@ pub async fn delete_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
     let snap_suffix = if let Some(b) = before_bytes.as_deref() {
         let snap_cfg = ctx.config_snapshot().snapshots;
         ctx.snapshots
-            .record_delete_file_with_turn(
-                &snap_cfg,
-                &resolved,
-                b,
-                ctx.current_turn.as_ref(),
-            )
+            .record_delete_file_with_turn(&snap_cfg, &resolved, b, ctx.current_turn.as_ref())
             .map(|r| format!(" [snapshot: {}]", r.id))
             .unwrap_or_default()
     } else {
