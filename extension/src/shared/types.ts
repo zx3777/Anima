@@ -67,6 +67,10 @@ export interface BridgeSettings {
    * pauses itself. `0` removes the brake entirely.
    */
   maxAutoRounds: number;
+  /** Optional user-authored custom instructions/rules appended to prompts. */
+  customInstructions: string;
+  /** Re-append customInstructions every N tool-result rounds (`0` = initial insert only). */
+  customInstructionsEveryNRounds: number;
 }
 
 export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
@@ -89,6 +93,8 @@ export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
   language: 'auto',
   theme: 'light',
   maxAutoRounds: 25,
+  customInstructions: '',
+  customInstructionsEveryNRounds: 0,
 };
 
 export const HIGH_RISK_TOOLS = new Set([

@@ -22,7 +22,11 @@ import {
   formatToolResultBlock,
   parseAnimaCalls,
 } from '../../shared/callParser.ts';
-import { buildAnimaInstructions } from '../../shared/promptBuilder.ts';
+import {
+  appendPeriodicReminder,
+  buildAnimaInstructions,
+  formatCustomRulesBlock,
+} from '../../shared/promptBuilder.ts';
 import { resolveToolEnablement } from '../../shared/toolEnablement.ts';
 import {
   DEFAULT_BRIDGE_SETTINGS,
@@ -248,6 +252,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
   const callSeqRef = useRef(0);
   const nextUid = useCallback(() => `u_${++callSeqRef.current}`, []);
   const deliveryQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const customReminderRoundsRef = useRef(0);
   const pendingStableScanRef = useRef<{ text: string; since: number } | null>(null);
   const stableTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scanDomCallsRef = useRef<(forceIncludeExisting?: boolean) => void>(() => {});
@@ -435,10 +440,27 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
             }
           }
 
+          const isNormalToolRound = tag !== 'parse-error';
+          const nextRound = isNormalToolRound
+            ? customReminderRoundsRef.current + 1
+            : customReminderRoundsRef.current;
+          if (isNormalToolRound) {
+            const reminded = appendPeriodicReminder(
+              textToInsert,
+              settingsRef.current.customInstructions,
+              settingsRef.current.customInstructionsEveryNRounds,
+              nextRound,
+            );
+            textToInsert = reminded.text;
+          }
+
           const before = adapter.getInputText();
           if (!(await adapter.insertText(textToInsert))) {
             showToast(tRef.current('toastInsertFailed'));
             return;
+          }
+          if (isNormalToolRound) {
+            customReminderRoundsRef.current = nextRound;
           }
           if (!allowAutoSend || !settingsRef.current.autoSend) return;
 
@@ -756,6 +778,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
         const isFirstTurnMigration = adapter.isSameConversation(conversationKeyRef.current, currentKey);
         conversationKeyRef.current = currentKey;
         if (!isFirstTurnMigration) {
+          customReminderRoundsRef.current = 0;
           processedSignaturesRef.current.clear();
           processedRepliesRef.current = new WeakMap();
           pendingStableScanRef.current = null;
@@ -1256,13 +1279,36 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
     }
 
     if (!isActive()) return;
-    const instructions = buildAnimaInstructions(targetTools, routedQuery);
+    const instructions = buildAnimaInstructions(
+      targetTools,
+      routedQuery,
+      settingsRef.current.customInstructions,
+    );
     const ok = await adapter.insertText(instructions);
+    if (ok) {
+      customReminderRoundsRef.current = 0;
+    }
     showToast(
       ok
         ? `Inserted ${targetTools.length} tool specs${routedQuery ? ' (BM25 routed)' : ''}`
         : 'Could not locate chat input box',
     );
+  };
+
+  const handleInsertCustomRules = async () => {
+    if (!isActive()) return;
+    const block = formatCustomRulesBlock(settingsRef.current.customInstructions);
+    if (!block) {
+      showToast(t('toastCustomRulesEmpty'));
+      return;
+    }
+    const ok = await adapter.insertText(block);
+    if (ok) {
+      customReminderRoundsRef.current = 0;
+      showToast(t('toastCustomRulesInserted'));
+    } else {
+      showToast(t('toastInsertFailed'));
+    }
   };
 
   insertInstructionsRef.current = () => {
@@ -2250,6 +2296,38 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
               </label>
             )}
 
+            <label style={{ fontSize: 12 }}>
+              {t('customInstructionsLabel')}
+              <textarea
+                className="anima-input"
+                rows={5}
+                style={{ marginTop: 4, resize: 'vertical', fontFamily: 'inherit', lineHeight: 1.4 }}
+                placeholder={t('customInstructionsPlaceholder')}
+                value={settings.customInstructions}
+                onChange={e => persistSettings({ customInstructions: e.target.value })}
+              />
+            </label>
+
+            <label style={{ fontSize: 12 }}>
+              {t('customInstructionsEveryLabel')}
+              <input
+                className="anima-input"
+                type="number"
+                min={0}
+                max={100}
+                style={{ marginTop: 4 }}
+                value={settings.customInstructionsEveryNRounds}
+                onChange={e =>
+                  persistSettings({
+                    customInstructionsEveryNRounds: Math.max(
+                      0,
+                      Math.min(100, Math.floor(Number(e.target.value) || 0)),
+                    ),
+                  })
+                }
+              />
+            </label>
+
             <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
               <button
                 className="anima-btn primary"
@@ -2276,6 +2354,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
         <button className="anima-btn primary" style={{ flex: 1 }} onClick={() => void handleInsertInstructions()}>
           {t('insertTools')} ({enabledTools.size})
         </button>
+        {settings.customInstructions.trim().length > 0 && (
+          <button
+            className="anima-btn"
+            onClick={() => void handleInsertCustomRules()}
+          >
+            {t('insertCustomRules')}
+          </button>
+        )}
         <button
           className="anima-btn"
           onClick={() => void sendRuntime({ type: 'ANIMA_RECONNECT' })}

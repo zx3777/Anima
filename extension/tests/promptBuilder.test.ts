@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildAnimaInstructions } from '../src/shared/promptBuilder.ts';
+import { appendPeriodicReminder, buildAnimaInstructions, formatCustomRulesBlock } from '../src/shared/promptBuilder.ts';
 import type { AnimaTool } from '../src/shared/types.ts';
 
 test('builds compact instructions with origin tags and optional markers', () => {
@@ -42,4 +42,33 @@ test('builds compact instructions with origin tags and optional markers', () => 
   assert.match(text, /read_file\(path:string, start_line\?:integer\)/);
   assert.match(text, /word_count\(text:string\) \[forged\]/);
   assert.match(text, /github\.get_issue\(id:integer\) \[github\]/);
+});
+
+test('omits custom rule tags when customInstructions is empty or whitespace', () => {
+  const textEmpty = buildAnimaInstructions([], undefined, '');
+  const textSpaces = buildAnimaInstructions([], undefined, '   \n\t  ');
+  assert.doesNotMatch(textEmpty, /<anima_custom_rules>/);
+  assert.doesNotMatch(textSpaces, /<anima_custom_rules>/);
+  assert.equal(formatCustomRulesBlock('   '), '');
+
+  const noRem = appendPeriodicReminder('<anima_result/>', '   ', 2, 2);
+  assert.equal(noRem.reminded, false);
+  assert.equal(noRem.text, '<anima_result/>');
+});
+
+test('appends custom rules on initial insert and periodic reminder every N rounds', () => {
+  const initial = buildAnimaInstructions([], undefined, '# Rule 1: Do not pip install');
+  assert.match(initial, /<anima_custom_rules>\n# Rule 1: Do not pip install\n<\/anima_custom_rules>/);
+
+  const r1 = appendPeriodicReminder('<anima_result/>', '# Rule 1', 3, 1);
+  assert.equal(r1.reminded, false);
+  assert.equal(r1.text, '<anima_result/>');
+
+  const r3 = appendPeriodicReminder('<anima_result/>', '# Rule 1', 3, 3);
+  assert.equal(r3.reminded, true);
+  assert.match(r3.text, /<anima_reminder>\n# Rule 1\n/);
+  assert.match(r3.text, /<\/anima_reminder>$/);
+
+  const disabled = appendPeriodicReminder('<anima_result/>', '# Rule 1', 0, 3);
+  assert.equal(disabled.reminded, false);
 });

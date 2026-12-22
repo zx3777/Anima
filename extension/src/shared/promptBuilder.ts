@@ -25,7 +25,45 @@ function formatCompactSignature(tool: AnimaTool): string {
   return `- ${tool.name}(${args.join(', ')}) ${tag ? `${tag} ` : ''}- ${tool.description}`.trim();
 }
 
-export function buildAnimaInstructions(tools: AnimaTool[], routedQuery?: string): string {
+export function formatCustomRulesBlock(customInstructions?: string): string {
+  const trimmed = customInstructions?.trim() ?? '';
+  if (!trimmed) return '';
+  return `<anima_custom_rules>\n${trimmed}\n</anima_custom_rules>`;
+}
+
+export function formatCustomReminderBlock(customInstructions?: string): string {
+  const trimmed = customInstructions?.trim() ?? '';
+  if (!trimmed) return '';
+  return [
+    '<anima_reminder>',
+    trimmed,
+    '(Background reminder only — continue the current task and follow these rules; no need to acknowledge separately.)',
+    '</anima_reminder>',
+  ].join('\n');
+}
+
+export function appendPeriodicReminder(
+  payloadText: string,
+  customInstructions: string | undefined,
+  everyNRounds: number,
+  completedRounds: number,
+): { text: string; reminded: boolean } {
+  const reminder = formatCustomReminderBlock(customInstructions);
+  if (!reminder || everyNRounds <= 0 || completedRounds <= 0) {
+    return { text: payloadText, reminded: false };
+  }
+  if (completedRounds % everyNRounds !== 0) {
+    return { text: payloadText, reminded: false };
+  }
+  const sep = payloadText.endsWith('\n') ? '\n' : '\n\n';
+  return { text: `${payloadText}${sep}${reminder}`, reminded: true };
+}
+
+export function buildAnimaInstructions(
+  tools: AnimaTool[],
+  routedQuery?: string,
+  customInstructions?: string,
+): string {
   const header = [
     '[Anima Local MCP Tools]',
     'To call a local tool, emit one or more XML blocks wrapped in a fenced ```xml code block with a valid JSON object body (prevents Markdown from corrupting quotes or code):',
@@ -44,6 +82,11 @@ export function buildAnimaInstructions(tools: AnimaTool[], routedQuery?: string)
   header.push('', `Available tools (${tools.length}):`);
   for (const tool of tools) {
     header.push(formatCompactSignature(tool));
+  }
+
+  const customBlock = formatCustomRulesBlock(customInstructions);
+  if (customBlock) {
+    header.push('', customBlock);
   }
 
   return header.join('\n');

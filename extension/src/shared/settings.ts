@@ -68,6 +68,13 @@ export function migrateBridgeSettings(raw: unknown): BridgeSettings {
       ? merged.theme
       : DEFAULT_BRIDGE_SETTINGS.theme,
     maxAutoRounds: clampMaxAutoRounds(merged.maxAutoRounds),
+    customInstructions:
+      typeof merged.customInstructions === 'string'
+        ? merged.customInstructions
+        : DEFAULT_BRIDGE_SETTINGS.customInstructions,
+    customInstructionsEveryNRounds: clampCustomReminderRounds(
+      merged.customInstructionsEveryNRounds,
+    ),
   };
 }
 
@@ -88,4 +95,16 @@ export function clampMaxAutoRounds(value: unknown): number {
   const n = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(n) || n < 0) return DEFAULT_BRIDGE_SETTINGS.maxAutoRounds;
   return Math.min(Math.floor(n), 1000);
+}
+
+/**
+ * Normalizes the periodic custom-instructions reminder interval.
+ * `0` disables periodic re-injection (initial Insert Tools only).
+ */
+export function clampCustomReminderRounds(value: unknown): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n) || n < 0) {
+    return DEFAULT_BRIDGE_SETTINGS.customInstructionsEveryNRounds;
+  }
+  return Math.min(Math.floor(n), 100);
 }

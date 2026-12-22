@@ -109,3 +109,14 @@ test('theme defaults to light, rejects invalid values, and resolves auto against
   assert.equal(resolveEffectiveTheme('auto', false), 'light');
   assert.equal(resolveEffectiveTheme('auto', true), 'dark');
 });
+
+test('normalizes customInstructions and periodic reminder rounds idempotently', () => {
+  assert.equal(migrateBridgeSettings(undefined).customInstructions, '');
+  assert.equal(migrateBridgeSettings(undefined).customInstructionsEveryNRounds, 0);
+  assert.equal(migrateBridgeSettings({ customInstructions: 123 as unknown as string }).customInstructions, '');
+  assert.equal(migrateBridgeSettings({ customInstructionsEveryNRounds: -5 }).customInstructionsEveryNRounds, 0);
+  assert.equal(migrateBridgeSettings({ customInstructionsEveryNRounds: 5.8 }).customInstructionsEveryNRounds, 5);
+  assert.equal(migrateBridgeSettings({ customInstructionsEveryNRounds: 999 }).customInstructionsEveryNRounds, 100);
+  const once = migrateBridgeSettings({ customInstructions: 'Rule A', customInstructionsEveryNRounds: 4 });
+  assert.deepEqual(migrateBridgeSettings(once), once);
+});
