@@ -29,6 +29,7 @@ use crate::config::AnimaConfig;
 use crate::grants::GrantEvent;
 use crate::mcp::protocol::{grant_notification, tools_list_changed_notification, McpDispatcher};
 use crate::registry::{route_tools, RegistryEvent, ToolRegistry};
+use crate::snapshots::{SnapshotDiffMode, DEFAULT_DIFF_MAX_CHARS};
 use crate::tools::ToolContext;
 
 #[derive(Clone)]
@@ -68,6 +69,8 @@ struct AuthQuery {
     session_id: Option<String>,
     include_code: Option<bool>,
     limit: Option<usize>,
+    path: Option<String>,
+    mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,6 +160,10 @@ pub fn build_router(state: GatewayState) -> Router {
         .route("/api/grants/{id}/deny", post(api_grant_deny_handler))
         .route("/api/audit", get(api_audit_handler))
         .route("/api/config", get(api_config_handler))
+        .route("/api/snapshots", get(api_snapshots_list_handler))
+        .route("/api/snapshots/clear", post(api_snapshots_clear_handler))
+        .route("/api/snapshots/{id}/diff", get(api_snapshot_diff_handler))
+        .route("/api/snapshots/{id}/restore", post(api_snapshot_restore_handler))
         .route("/ws", get(ws_handler))
         .route("/sse", get(sse_handler))
         .route("/message", get(ws_handler).post(message_post_handler))
@@ -294,6 +301,103 @@ async fn api_grant_deny_handler(
         Ok(grant) => Json(json!({ "ok": true, "grant": grant })).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_snapshots_list_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Query(query): Query<AuthQuery>,
+) -> Response {
+    if let Err((code, msg)) = check_security(&state, &headers, query.token.as_deref()) {
+        return (code, msg).into_response();
+    }
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let snapshots = state.ctx.snapshots.list(limit, query.path.as_deref());
+    Json(json!({ "ok": true, "snapshots": snapshots })).into_response()
+}
+
+async fn api_snapshot_diff_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Query(query): Query<AuthQuery>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err((code, msg)) = check_security(&state, &headers, query.token.as_deref()) {
+        return (code, msg).into_response();
+    }
+    let mode = SnapshotDiffMode::parse(query.mode.as_deref());
+    match state
+        .ctx
+        .snapshots
+        .diff(&id, mode, DEFAULT_DIFF_MAX_CHARS, |p| {
+            state.ctx.resolve_for_write(p)
+        }) {
+        Ok(result) => Json(json!({
+            "ok": true,
+            "record": result.record,
+            "mode": result.mode,
+            "diff": result.diff,
+            "truncated": result.truncated,
+            "available": result.available,
+            "note": result.note
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_snapshot_restore_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Query(query): Query<AuthQuery>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err((code, msg)) = check_security(&state, &headers, query.token.as_deref()) {
+        return (code, msg).into_response();
+    }
+    let cfg = state.ctx.config_snapshot().snapshots;
+    match state
+        .ctx
+        .snapshots
+        .restore(&id, &cfg, |p| state.ctx.resolve_for_write(p))
+    {
+        Ok(result) => Json(json!({
+            "ok": true,
+            "restored_id": result.restored_id,
+            "backup_snapshot_id": result.backup_snapshot_id,
+            "path": result.path,
+            "from_path": result.from_path,
+            "message": result.message
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_snapshots_clear_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Query(query): Query<AuthQuery>,
+) -> Response {
+    if let Err((code, msg)) = check_security(&state, &headers, query.token.as_deref()) {
+        return (code, msg).into_response();
+    }
+    match state.ctx.snapshots.clear() {
+        Ok(cleared) => Json(json!({ "ok": true, "cleared": cleared })).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": err.to_string() })),
         )
             .into_response(),

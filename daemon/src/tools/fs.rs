@@ -2,13 +2,18 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use similar::TextDiff;
+use std::collections::HashMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
 use crate::registry::ToolDefinition;
 use crate::tools::{ToolContext, ToolOutput};
 use crate::util::{atomic_write, portable_rel_path, truncate_head_tail};
+
+const MAX_READ_FILES_BATCH: usize = 20;
+const MAX_BATCH_EDITS: usize = 30;
 
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![
@@ -28,6 +33,35 @@ pub fn definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "read_files".to_string(),
+            description: "Read multiple text files inside allowed_roots in a single call with per-file line slicing and a shared byte budget (max 20 files).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "files": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "description": "List of file read requests.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "File path (absolute or relative to primary allowed root)." },
+                                "start_line": { "type": "integer", "minimum": 1, "description": "Optional 1-based start line." },
+                                "end_line": { "type": "integer", "minimum": 1, "description": "Optional 1-based inclusive end line." },
+                                "max_bytes": { "type": "integer", "minimum": 64, "description": "Optional per-file UTF-8 byte limit." }
+                            },
+                            "required": ["path"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "max_total_bytes": { "type": "integer", "minimum": 256, "description": "Maximum combined UTF-8 bytes across all files (default config max_output_bytes, typically 65536)." }
+                },
+                "required": ["files"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
             name: "write_file".to_string(),
             description: "Atomically write or overwrite a file inside allowed_roots using temp-file + sync + rename.".to_string(),
             input_schema: json!({
@@ -43,12 +77,12 @@ pub fn definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "edit_file".to_string(),
-            description: "Edit a file via exact snippet match or 1-based line range replacement and return a unified diff. Supports dry_run preview.".to_string(),
+            description: "Edit a file via exact snippet match (with CRLF and indent-tolerant unique-match fallback) or 1-based line range replacement, returning a unified diff. Supports dry_run preview.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Target file path inside allowed_roots." },
-                    "old_text": { "type": "string", "description": "Exact text snippet to replace." },
+                    "old_text": { "type": "string", "description": "Text snippet to replace (exact match preferred; falls back to CRLF-normalized and unique indent-tolerant matching)." },
                     "new_text": { "type": "string", "description": "Replacement text." },
                     "replace_all": { "type": "boolean", "description": "Replace all occurrences of old_text (default false)." },
                     "start_line": { "type": "integer", "minimum": 1, "description": "1-based start line for line-range replacement." },
@@ -56,6 +90,38 @@ pub fn definitions() -> Vec<ToolDefinition> {
                     "dry_run": { "type": "boolean", "description": "Return unified diff without modifying the file (default false)." }
                 },
                 "required": ["path", "new_text"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "batch_edit".to_string(),
+            description: "Apply multiple edits across one or more files in a single call (max 30 edits). Validates in memory first when atomic=true so no files are modified on error, captures snapshots per modified file, and returns unified diffs.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 30,
+                        "description": "Ordered list of edits to apply. Multiple edits may target the same file.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Target file path inside allowed_roots." },
+                                "old_text": { "type": "string", "description": "Text snippet to replace (supports CRLF and indent-tolerant unique-match fallback)." },
+                                "new_text": { "type": "string", "description": "Replacement text." },
+                                "replace_all": { "type": "boolean", "description": "Replace all occurrences of old_text (default false)." },
+                                "start_line": { "type": "integer", "minimum": 1, "description": "1-based start line for line-range replacement." },
+                                "end_line": { "type": "integer", "minimum": 1, "description": "1-based inclusive end line (defaults to start_line)." }
+                            },
+                            "required": ["path", "new_text"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "dry_run": { "type": "boolean", "description": "Preview unified diffs without modifying any files (default false)." },
+                    "atomic": { "type": "boolean", "description": "Abort the entire batch without writing any files if any edit fails (default true)." }
+                },
+                "required": ["edits"],
                 "additionalProperties": false
             }),
         },
@@ -112,70 +178,153 @@ struct ReadFileArgs {
     max_bytes: Option<usize>,
 }
 
+fn read_resolved_file(
+    resolved: &Path,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    max_bytes: usize,
+) -> std::result::Result<String, String> {
+    if !resolved.is_file() {
+        return Err(format!(
+            "target is not a regular file: {}",
+            resolved.display()
+        ));
+    }
+
+    let bytes = fs::read(resolved)
+        .map_err(|err| format!("failed to read {}: {err}", resolved.display()))?;
+
+    if bytes.iter().take(8192).any(|&b| b == 0) {
+        return Err(format!(
+            "refusing to read binary file ({} bytes): {}",
+            bytes.len(),
+            resolved.display()
+        ));
+    }
+
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("file is not valid UTF-8: {}", resolved.display()))?;
+
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len();
+
+    if total_lines == 0 {
+        return Ok(format!(
+            "[file: {} | 0 lines | 0 bytes]\n",
+            resolved.display()
+        ));
+    }
+
+    let start = start_line.unwrap_or(1).max(1);
+    let end = end_line.unwrap_or(total_lines).min(total_lines);
+    if start > total_lines {
+        return Ok(format!(
+            "[file: {} | requested start_line {start} exceeds total {total_lines} lines]\n",
+            resolved.display()
+        ));
+    }
+    if end < start {
+        return Err(format!(
+            "end_line ({end}) must be >= start_line ({start})"
+        ));
+    }
+
+    let slice = lines[start - 1..end].join("\n");
+    let (body, truncated) = truncate_head_tail(&slice, max_bytes.max(64));
+    let header = format!(
+        "[file: {} | lines {start}-{end} of {total_lines}{}]\n",
+        resolved.display(),
+        if truncated { " | truncated" } else { "" }
+    );
+    Ok(format!("{header}{body}"))
+}
+
 pub async fn read_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
     let params: ReadFileArgs =
         serde_json::from_value(args).context("invalid read_file arguments")?;
     let resolved = ctx.resolve_existing(&params.path)?;
-    if !resolved.is_file() {
-        return Ok(ToolOutput::err(format!(
-            "target is not a regular file: {}",
-            resolved.display()
-        )));
-    }
-
-    let bytes =
-        fs::read(&resolved).with_context(|| format!("failed to read {}", resolved.display()))?;
-
-    if bytes.iter().take(8192).any(|&b| b == 0) {
-        return Ok(ToolOutput::err(format!(
-            "refusing to read binary file ({} bytes): {}",
-            bytes.len(),
-            resolved.display()
-        )));
-    }
-
-    let text = String::from_utf8(bytes)
-        .map_err(|_| anyhow::anyhow!("file is not valid UTF-8: {}", resolved.display()))?;
-
-    let lines: Vec<&str> = text.lines().collect();
-    let total_lines = lines.len();
     let max_output = ctx.config_snapshot().exec.max_output_bytes;
     let max_bytes = params.max_bytes.unwrap_or(max_output).max(64);
-
-    if total_lines == 0 {
-        return Ok(ToolOutput::ok(format!(
-            "[file: {} | 0 lines | 0 bytes]\n",
-            resolved.display()
-        )));
+    match read_resolved_file(&resolved, params.start_line, params.end_line, max_bytes) {
+        Ok(text) => Ok(ToolOutput::ok(text)),
+        Err(err) => Ok(ToolOutput::err(err)),
     }
+}
 
-    let start = params.start_line.unwrap_or(1).max(1);
-    let end = params.end_line.unwrap_or(total_lines).min(total_lines);
-    if start > total_lines {
-        return Ok(ToolOutput::ok(format!(
-            "[file: {} | requested start_line {} exceeds total {} lines]\n",
-            resolved.display(),
-            start,
-            total_lines
-        )));
+#[derive(Deserialize)]
+struct ReadFilesArgs {
+    files: Vec<ReadFileArgs>,
+    max_total_bytes: Option<usize>,
+}
+
+pub async fn read_files(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+    let params: ReadFilesArgs =
+        serde_json::from_value(args).context("invalid read_files arguments")?;
+    if params.files.is_empty() {
+        return Ok(ToolOutput::err("files must not be empty"));
     }
-    if end < start {
+    if params.files.len() > MAX_READ_FILES_BATCH {
         return Ok(ToolOutput::err(format!(
-            "end_line ({end}) must be >= start_line ({start})"
+            "read_files supports at most {MAX_READ_FILES_BATCH} files per call (got {})",
+            params.files.len()
         )));
     }
 
-    let slice = lines[start - 1..end].join("\n");
-    let (body, truncated) = truncate_head_tail(&slice, max_bytes);
+    let default_budget = ctx.config_snapshot().exec.max_output_bytes;
+    let total_budget = params.max_total_bytes.unwrap_or(default_budget).max(256);
+    let mut remaining_budget = total_budget;
+
+    let mut sections: Vec<String> = Vec::with_capacity(params.files.len());
+    let mut ok_count: usize = 0;
+    let mut err_count: usize = 0;
+
+    for (idx, item) in params.files.iter().enumerate() {
+        let remaining_files = params.files.len() - idx;
+        if remaining_budget < 64 {
+            err_count += 1;
+            sections.push(format!(
+                "[file: {} | skipped: max_total_bytes ({total_budget}) budget exhausted]",
+                item.path
+            ));
+            continue;
+        }
+        let fair_share = (remaining_budget / remaining_files).max(64);
+        let per_file_limit = item
+            .max_bytes
+            .unwrap_or(fair_share)
+            .min(remaining_budget)
+            .max(64);
+
+        let res = match ctx.resolve_existing(&item.path) {
+            Ok(resolved) => {
+                read_resolved_file(&resolved, item.start_line, item.end_line, per_file_limit)
+            }
+            Err(err) => Err(err.to_string()),
+        };
+        match res {
+            Ok(content) => {
+                ok_count += 1;
+                remaining_budget = remaining_budget.saturating_sub(content.len());
+                sections.push(content.trim_end_matches('\n').to_string());
+            }
+            Err(err) => {
+                err_count += 1;
+                sections.push(format!("[file: {} | error: {err}]", item.path));
+            }
+        }
+    }
+
     let header = format!(
-        "[file: {} | lines {}-{} of {}{}]\n",
-        resolved.display(),
-        start,
-        end,
-        total_lines,
-        if truncated { " | truncated" } else { "" }
+        "[read_files: {} requested | {ok_count} ok | {err_count} errors]\n\n",
+        params.files.len()
     );
-    Ok(ToolOutput::ok(format!("{header}{body}")))
+    let body = sections.join("\n\n");
+    let full = format!("{header}{body}");
+    if ok_count == 0 && err_count > 0 {
+        Ok(ToolOutput::err(full))
+    } else {
+        Ok(ToolOutput::ok(full))
+    }
 }
 
 #[derive(Deserialize)]
@@ -206,14 +355,389 @@ pub async fn write_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         }
     }
 
+    let before = if resolved.is_file() {
+        fs::read(&resolved).ok()
+    } else {
+        None
+    };
+
     atomic_write(&resolved, params.content.as_bytes())
         .with_context(|| format!("failed to write {}", resolved.display()))?;
 
-    Ok(ToolOutput::ok(format!(
-        "Wrote {} bytes atomically to {}",
-        params.content.len(),
-        resolved.display()
-    )))
+    let unchanged = before.as_deref() == Some(params.content.as_bytes());
+    let snap = if unchanged {
+        None
+    } else {
+        let snap_cfg = ctx.config_snapshot().snapshots;
+        ctx.snapshots.record_text_change(
+            &snap_cfg,
+            "write_file",
+            &resolved,
+            before.as_deref(),
+            params.content.as_bytes(),
+            None,
+        )
+    };
+
+    let msg = match snap {
+        Some(rec) if !rec.existed => format!(
+            "Wrote {} bytes atomically to {} (created, +{} lines | snapshot: {})",
+            params.content.len(),
+            resolved.display(),
+            rec.added_lines,
+            rec.id
+        ),
+        Some(rec) => format!(
+            "Wrote {} bytes atomically to {} (+{}/-{} lines | snapshot: {})",
+            params.content.len(),
+            resolved.display(),
+            rec.added_lines,
+            rec.removed_lines,
+            rec.id
+        ),
+        None => format!(
+            "Wrote {} bytes atomically to {}",
+            params.content.len(),
+            resolved.display()
+        ),
+    };
+    Ok(ToolOutput::ok(msg))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchMode {
+    Exact,
+    LineRange,
+    CrlfNormalized,
+    IndentTolerant,
+}
+
+impl MatchMode {
+    fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Exact | Self::LineRange => None,
+            Self::CrlfNormalized => Some("matched via crlf-normalized fallback"),
+            Self::IndentTolerant => Some("matched via indent-tolerant fallback"),
+        }
+    }
+}
+
+struct EditSpec<'a> {
+    old_text: Option<&'a str>,
+    new_text: &'a str,
+    replace_all: bool,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+}
+
+fn normalize_line_endings(input: &str, to_crlf: bool) -> String {
+    let lf = input.replace("\r\n", "\n");
+    if to_crlf {
+        lf.replace('\n', "\r\n")
+    } else {
+        lf
+    }
+}
+
+fn split_lines_with_endings(input: &str) -> Vec<(&str, &str)> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            if i > start && bytes[i - 1] == b'\r' {
+                out.push((&input[start..i - 1], "\r\n"));
+            } else {
+                out.push((&input[start..i], "\n"));
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.push((&input[start..], ""));
+    }
+    out
+}
+
+fn leading_ws(line: &str) -> &str {
+    let end = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    &line[..end]
+}
+
+fn indent_cols(line: &str) -> usize {
+    leading_ws(line)
+        .bytes()
+        .map(|b| if b == b'\t' { 4 } else { 1 })
+        .sum()
+}
+
+fn rebase_line_indent(line: &str, old_anchor_ws: &str, orig_anchor_ws: &str) -> String {
+    if line.trim().is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = line.strip_prefix(old_anchor_ws) {
+        return format!("{orig_anchor_ws}{rest}");
+    }
+    let old_cols = indent_cols(old_anchor_ws) as isize;
+    let line_cols = indent_cols(line) as isize;
+    let orig_cols = indent_cols(orig_anchor_ws) as isize;
+    let delta = line_cols - old_cols;
+    let target_cols = (orig_cols + delta).max(0) as usize;
+    let content = line.trim_start_matches([' ', '\t']);
+
+    if delta == 0 {
+        return format!("{orig_anchor_ws}{content}");
+    }
+    if orig_anchor_ws.contains('\t') && !orig_anchor_ws.contains(' ') {
+        let tabs = target_cols / 4;
+        let spaces = target_cols % 4;
+        let mut out = String::with_capacity(tabs + spaces + content.len());
+        for _ in 0..tabs {
+            out.push('\t');
+        }
+        for _ in 0..spaces {
+            out.push(' ');
+        }
+        out.push_str(content);
+        return out;
+    }
+    format!("{}{content}", " ".repeat(target_cols))
+}
+
+fn try_indent_tolerant_replace(
+    original: &str,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    display_path: &Path,
+) -> std::result::Result<Option<String>, String> {
+    let old_norm = old_text.replace("\r\n", "\n");
+    let old_body = old_norm.strip_suffix('\n').unwrap_or(&old_norm);
+    let old_lines: Vec<&str> = old_body.split('\n').collect();
+    if old_lines.is_empty() || old_lines.iter().all(|l| l.trim().is_empty()) {
+        return Ok(None);
+    }
+
+    let orig_lines = split_lines_with_endings(original);
+    let window = old_lines.len();
+    if window > orig_lines.len() {
+        return Ok(None);
+    }
+
+    let anchor_idx = old_lines
+        .iter()
+        .position(|l| !l.trim().is_empty())
+        .unwrap_or(0);
+    let old_anchor_ws = leading_ws(old_lines[anchor_idx]);
+    let old_anchor_cols = indent_cols(old_lines[anchor_idx]) as isize;
+    let old_uses_tab = old_anchor_ws.contains('\t');
+
+    let mut matched_starts: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i + window <= orig_lines.len() {
+        let mut all_match = true;
+        for k in 0..window {
+            let old_trimmed = old_lines[k].trim();
+            let orig_trimmed = orig_lines[i + k].0.trim();
+            if old_trimmed != orig_trimmed {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
+            let orig_anchor_ws = leading_ws(orig_lines[i + anchor_idx].0);
+            let orig_anchor_cols = indent_cols(orig_lines[i + anchor_idx].0) as isize;
+            let orig_uses_tab = orig_anchor_ws.contains('\t');
+            let same_style = old_uses_tab == orig_uses_tab;
+
+            for k in 0..window {
+                if old_lines[k].trim().is_empty() {
+                    continue;
+                }
+                let old_rel = indent_cols(old_lines[k]) as isize - old_anchor_cols;
+                let orig_rel = indent_cols(orig_lines[i + k].0) as isize - orig_anchor_cols;
+                let indent_ok = if same_style {
+                    orig_rel == old_rel
+                } else {
+                    // Do not guess multi-level indent conversion between tabs and spaces
+                    old_rel == 0 && orig_rel == 0
+                };
+                if !indent_ok {
+                    all_match = false;
+                    break;
+                }
+            }
+        }
+
+        if all_match {
+            matched_starts.push(i);
+            i += window;
+        } else {
+            i += 1;
+        }
+    }
+
+    if matched_starts.is_empty() {
+        return Ok(None);
+    }
+    if matched_starts.len() > 1 && !replace_all {
+        return Err(format!(
+            "old_text matched {} times (indent-tolerant) in {}; provide more context or set replace_all=true",
+            matched_starts.len(),
+            display_path.display()
+        ));
+    }
+
+    let file_uses_crlf = original.contains("\r\n");
+    let block_eol = if file_uses_crlf { "\r\n" } else { "\n" };
+    let new_norm = new_text.replace("\r\n", "\n");
+    let new_lines: Vec<&str> = if new_text.is_empty() {
+        Vec::new()
+    } else {
+        let stripped = new_norm.strip_suffix('\n').unwrap_or(&new_norm);
+        stripped.split('\n').collect()
+    };
+
+    let mut out = String::with_capacity(original.len() + new_text.len());
+    let mut cursor = 0usize;
+    let targets = if replace_all {
+        matched_starts.as_slice()
+    } else {
+        &matched_starts[..1]
+    };
+
+    for &start in targets {
+        for &(line, eol) in &orig_lines[cursor..start] {
+            out.push_str(line);
+            out.push_str(eol);
+        }
+        let orig_anchor_ws = leading_ws(orig_lines[start + anchor_idx].0);
+        let block_last_eol = orig_lines[start + window - 1].1;
+        for (idx, nl) in new_lines.iter().enumerate() {
+            let rebased = rebase_line_indent(nl, old_anchor_ws, orig_anchor_ws);
+            out.push_str(&rebased);
+            if idx + 1 < new_lines.len() {
+                out.push_str(block_eol);
+            } else {
+                out.push_str(block_last_eol);
+            }
+        }
+        cursor = start + window;
+    }
+    for &(line, eol) in &orig_lines[cursor..] {
+        out.push_str(line);
+        out.push_str(eol);
+    }
+
+    Ok(Some(out))
+}
+
+fn apply_edit_operation(
+    original: &str,
+    display_path: &Path,
+    spec: &EditSpec<'_>,
+) -> std::result::Result<(String, MatchMode), String> {
+    if let Some(old_text) = spec.old_text {
+        if old_text.is_empty() {
+            return Err("old_text must not be empty when provided".to_string());
+        }
+
+        // Tier 1: exact match
+        let exact_matches = original.match_indices(old_text).count();
+        if exact_matches > 0 {
+            if exact_matches > 1 && !spec.replace_all {
+                return Err(format!(
+                    "old_text matched {exact_matches} times in {}; provide more context or set replace_all=true",
+                    display_path.display()
+                ));
+            }
+            let updated = if spec.replace_all {
+                original.replace(old_text, spec.new_text)
+            } else {
+                original.replacen(old_text, spec.new_text, 1)
+            };
+            return Ok((updated, MatchMode::Exact));
+        }
+
+        // Tier 2: CRLF <-> LF normalized exact match
+        let file_uses_crlf = original.contains("\r\n");
+        let old_adapted = normalize_line_endings(old_text, file_uses_crlf);
+        if old_adapted != old_text {
+            let crlf_matches = original.match_indices(&old_adapted).count();
+            if crlf_matches > 0 {
+                if crlf_matches > 1 && !spec.replace_all {
+                    return Err(format!(
+                        "old_text matched {crlf_matches} times (after line-ending normalization) in {}; provide more context or set replace_all=true",
+                        display_path.display()
+                    ));
+                }
+                let new_adapted = normalize_line_endings(spec.new_text, file_uses_crlf);
+                let updated = if spec.replace_all {
+                    original.replace(&old_adapted, &new_adapted)
+                } else {
+                    original.replacen(&old_adapted, &new_adapted, 1)
+                };
+                return Ok((updated, MatchMode::CrlfNormalized));
+            }
+        }
+
+        // Tier 3: line-based indent-tolerant unique-match fallback with indentation rebasing
+        if let Some(updated) = try_indent_tolerant_replace(
+            original,
+            old_text,
+            spec.new_text,
+            spec.replace_all,
+            display_path,
+        )? {
+            return Ok((updated, MatchMode::IndentTolerant));
+        }
+
+        return Err(format!("old_text not found in {}", display_path.display()));
+    }
+
+    if let Some(start_line) = spec.start_line {
+        if start_line == 0 {
+            return Err("start_line must be >= 1".to_string());
+        }
+        let file_uses_crlf = original.contains("\r\n");
+        let eol = if file_uses_crlf { "\r\n" } else { "\n" };
+        let had_trailing_newline = original.ends_with('\n');
+        let mut lines: Vec<String> = original.lines().map(str::to_string).collect();
+        if start_line > lines.len() {
+            return Err(format!(
+                "start_line {start_line} exceeds file line count {}",
+                lines.len()
+            ));
+        }
+        let end_line = spec.end_line.unwrap_or(start_line);
+        if end_line < start_line || end_line > lines.len() {
+            return Err(format!(
+                "invalid line range {start_line}..={end_line} for file with {} lines",
+                lines.len()
+            ));
+        }
+        let replacement_lines: Vec<String> = if spec.new_text.is_empty() {
+            Vec::new()
+        } else {
+            spec.new_text.lines().map(str::to_string).collect()
+        };
+        lines.splice((start_line - 1)..end_line, replacement_lines);
+        let mut joined = lines.join(eol);
+        if had_trailing_newline && !joined.is_empty() {
+            joined.push_str(eol);
+        }
+        return Ok((joined, MatchMode::LineRange));
+    }
+
+    Err("edit_file requires either old_text or start_line".to_string())
 }
 
 #[derive(Deserialize)]
@@ -243,62 +767,16 @@ pub async fn edit_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
     let original = fs::read_to_string(&resolved)
         .with_context(|| format!("failed to read {}", resolved.display()))?;
 
-    let updated = if let Some(old_text) = &params.old_text {
-        if old_text.is_empty() {
-            return Ok(ToolOutput::err("old_text must not be empty when provided"));
-        }
-        let matches = original.match_indices(old_text).count();
-        if matches == 0 {
-            return Ok(ToolOutput::err(format!(
-                "old_text not found in {}",
-                resolved.display()
-            )));
-        }
-        if matches > 1 && !params.replace_all {
-            return Ok(ToolOutput::err(format!(
-                "old_text matched {matches} times in {}; provide more context or set replace_all=true",
-                resolved.display()
-            )));
-        }
-        if params.replace_all {
-            original.replace(old_text, &params.new_text)
-        } else {
-            original.replacen(old_text, &params.new_text, 1)
-        }
-    } else if let Some(start_line) = params.start_line {
-        if start_line == 0 {
-            return Ok(ToolOutput::err("start_line must be >= 1"));
-        }
-        let had_trailing_newline = original.ends_with('\n');
-        let mut lines: Vec<String> = original.lines().map(|l| l.to_string()).collect();
-        if start_line > lines.len() {
-            return Ok(ToolOutput::err(format!(
-                "start_line {start_line} exceeds file line count {}",
-                lines.len()
-            )));
-        }
-        let end_line = params.end_line.unwrap_or(start_line);
-        if end_line < start_line || end_line > lines.len() {
-            return Ok(ToolOutput::err(format!(
-                "invalid line range {start_line}..={end_line} for file with {} lines",
-                lines.len()
-            )));
-        }
-        let replacement_lines: Vec<String> = if params.new_text.is_empty() {
-            Vec::new()
-        } else {
-            params.new_text.lines().map(|l| l.to_string()).collect()
-        };
-        lines.splice((start_line - 1)..end_line, replacement_lines);
-        let mut joined = lines.join("\n");
-        if had_trailing_newline && !joined.is_empty() {
-            joined.push('\n');
-        }
-        joined
-    } else {
-        return Ok(ToolOutput::err(
-            "edit_file requires either old_text or start_line",
-        ));
+    let spec = EditSpec {
+        old_text: params.old_text.as_deref(),
+        new_text: &params.new_text,
+        replace_all: params.replace_all,
+        start_line: params.start_line,
+        end_line: params.end_line,
+    };
+    let (updated, match_mode) = match apply_edit_operation(&original, &resolved, &spec) {
+        Ok(res) => res,
+        Err(err) => return Ok(ToolOutput::err(err)),
     };
 
     let diff = TextDiff::from_lines(&original, &updated);
@@ -311,10 +789,16 @@ pub async fn edit_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         )
         .to_string();
 
+    let mode_suffix = match_mode
+        .note()
+        .map(|n| format!(" [{n}]"))
+        .unwrap_or_default();
+
     if params.dry_run {
         return Ok(ToolOutput::ok(format!(
-            "[dry_run] preview diff for {}:\n{}",
+            "[dry_run] preview diff for {}{}:\n{}",
             resolved.display(),
+            mode_suffix,
             if unified.is_empty() {
                 "(no changes)".to_string()
             } else {
@@ -323,20 +807,269 @@ pub async fn edit_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         )));
     }
 
+    let mut snapshot_id = None;
     if original != updated {
         atomic_write(&resolved, updated.as_bytes())
             .with_context(|| format!("failed to write {}", resolved.display()))?;
+        let snap_cfg = ctx.config_snapshot().snapshots;
+        snapshot_id = ctx
+            .snapshots
+            .record_text_change(
+                &snap_cfg,
+                "edit_file",
+                &resolved,
+                Some(original.as_bytes()),
+                updated.as_bytes(),
+                None,
+            )
+            .map(|r| r.id);
     }
 
+    let snap_suffix = snapshot_id
+        .map(|id| format!(" [snapshot: {id}]"))
+        .unwrap_or_default();
+
     Ok(ToolOutput::ok(format!(
-        "Edited {}:\n{}",
+        "Edited {}{}{}:\n{}",
         resolved.display(),
+        mode_suffix,
+        snap_suffix,
         if unified.is_empty() {
             "(no changes)".to_string()
         } else {
             unified
         }
     )))
+}
+
+#[derive(Deserialize)]
+struct BatchEditItem {
+    path: String,
+    old_text: Option<String>,
+    new_text: String,
+    #[serde(default)]
+    replace_all: bool,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct BatchEditArgs {
+    edits: Vec<BatchEditItem>,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default = "default_true")]
+    atomic: bool,
+}
+
+struct FileStage {
+    path: PathBuf,
+    original: String,
+    current: String,
+    applied_edits: usize,
+    notes: Vec<&'static str>,
+}
+
+pub async fn batch_edit(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+    let params: BatchEditArgs =
+        serde_json::from_value(args).context("invalid batch_edit arguments")?;
+    if params.edits.is_empty() {
+        return Ok(ToolOutput::err("edits must not be empty"));
+    }
+    if params.edits.len() > MAX_BATCH_EDITS {
+        return Ok(ToolOutput::err(format!(
+            "batch_edit supports at most {MAX_BATCH_EDITS} edits per call (got {})",
+            params.edits.len()
+        )));
+    }
+
+    let mut stages: Vec<FileStage> = Vec::new();
+    let mut index_by_path: HashMap<PathBuf, usize> = HashMap::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut applied_total: usize = 0;
+
+    // Phase 1: validate and stage every edit in memory before touching disk
+    for (idx, item) in params.edits.iter().enumerate() {
+        let edit_num = idx + 1;
+        let resolved = match ctx.resolve_existing(&item.path) {
+            Ok(p) => p,
+            Err(err) => {
+                let msg = format!("edit #{edit_num} ({}): {err}", item.path);
+                if params.atomic {
+                    return Ok(ToolOutput::err(format!(
+                        "batch_edit aborted (atomic=true, 0 files modified): {msg}"
+                    )));
+                }
+                errors.push(msg);
+                continue;
+            }
+        };
+        if !resolved.is_file() {
+            let msg = format!(
+                "edit #{edit_num} ({}): target is not a regular file",
+                resolved.display()
+            );
+            if params.atomic {
+                return Ok(ToolOutput::err(format!(
+                    "batch_edit aborted (atomic=true, 0 files modified): {msg}"
+                )));
+            }
+            errors.push(msg);
+            continue;
+        }
+
+        let stage_idx = if let Some(&existing_idx) = index_by_path.get(&resolved) {
+            existing_idx
+        } else {
+            let content = match fs::read_to_string(&resolved) {
+                Ok(c) => c,
+                Err(err) => {
+                    let msg = format!(
+                        "edit #{edit_num} ({}): failed to read: {err}",
+                        resolved.display()
+                    );
+                    if params.atomic {
+                        return Ok(ToolOutput::err(format!(
+                            "batch_edit aborted (atomic=true, 0 files modified): {msg}"
+                        )));
+                    }
+                    errors.push(msg);
+                    continue;
+                }
+            };
+            let new_idx = stages.len();
+            stages.push(FileStage {
+                path: resolved.clone(),
+                original: content.clone(),
+                current: content,
+                applied_edits: 0,
+                notes: Vec::new(),
+            });
+            index_by_path.insert(resolved.clone(), new_idx);
+            new_idx
+        };
+
+        let spec = EditSpec {
+            old_text: item.old_text.as_deref(),
+            new_text: &item.new_text,
+            replace_all: item.replace_all,
+            start_line: item.start_line,
+            end_line: item.end_line,
+        };
+        match apply_edit_operation(&stages[stage_idx].current, &resolved, &spec) {
+            Ok((updated, mode)) => {
+                stages[stage_idx].current = updated;
+                stages[stage_idx].applied_edits += 1;
+                if let Some(note) = mode.note() {
+                    if !stages[stage_idx].notes.contains(&note) {
+                        stages[stage_idx].notes.push(note);
+                    }
+                }
+                applied_total += 1;
+            }
+            Err(err) => {
+                let msg = format!("edit #{edit_num} ({}): {err}", resolved.display());
+                if params.atomic {
+                    return Ok(ToolOutput::err(format!(
+                        "batch_edit aborted (atomic=true, 0 files modified): {msg}"
+                    )));
+                }
+                errors.push(msg);
+            }
+        }
+    }
+
+    // Phase 2: commit changed files (unless dry_run), capture snapshots, and build diffs
+    let snap_cfg = ctx.config_snapshot().snapshots;
+    let mut modified_files: usize = 0;
+    let mut file_sections: Vec<String> = Vec::with_capacity(stages.len());
+
+    for stage in &stages {
+        if stage.applied_edits == 0 {
+            continue;
+        }
+        let changed = stage.original != stage.current;
+        let diff = TextDiff::from_lines(&stage.original, &stage.current);
+        let unified = diff
+            .unified_diff()
+            .context_radius(3)
+            .header(
+                &format!("a/{}", stage.path.display()),
+                &format!("b/{}", stage.path.display()),
+            )
+            .to_string();
+
+        let note_suffix = if stage.notes.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", stage.notes.join("; "))
+        };
+
+        let mut snap_suffix = String::new();
+        if changed {
+            modified_files += 1;
+            if !params.dry_run {
+                atomic_write(&stage.path, stage.current.as_bytes())
+                    .with_context(|| format!("failed to write {}", stage.path.display()))?;
+                if let Some(rec) = ctx.snapshots.record_text_change(
+                    &snap_cfg,
+                    "batch_edit",
+                    &stage.path,
+                    Some(stage.original.as_bytes()),
+                    stage.current.as_bytes(),
+                    None,
+                ) {
+                    snap_suffix = format!(" [snapshot: {}]", rec.id);
+                }
+            }
+        }
+
+        let body = if unified.is_empty() {
+            "(no changes)".to_string()
+        } else {
+            unified
+        };
+        file_sections.push(format!(
+            "--- {}{}{} ({} edit{}) ---\n{}",
+            stage.path.display(),
+            note_suffix,
+            snap_suffix,
+            stage.applied_edits,
+            if stage.applied_edits == 1 { "" } else { "s" },
+            body
+        ));
+    }
+
+    let prefix = if params.dry_run { "[dry_run] " } else { "" };
+    let header = format!(
+        "{prefix}[batch_edit: {applied_total}/{} edits applied | {modified_files} files modified | {} errors]\n",
+        params.edits.len(),
+        errors.len()
+    );
+
+    let mut body = String::new();
+    if !errors.is_empty() {
+        body.push_str("Errors:\n");
+        for err in &errors {
+            body.push_str(&format!("  - {err}\n"));
+        }
+        body.push('\n');
+    }
+    body.push_str(&file_sections.join("\n\n"));
+
+    let max_output = ctx.config_snapshot().exec.max_output_bytes;
+    let (bounded, truncated) = truncate_head_tail(&body, max_output);
+    let footer = if truncated {
+        "\n[output truncated; inspect full per-file diffs in the Snapshots tab]"
+    } else {
+        ""
+    };
+    let full = format!("{header}{bounded}{footer}");
+    if applied_total == 0 && !errors.is_empty() {
+        Ok(ToolOutput::err(full))
+    } else {
+        Ok(ToolOutput::ok(full))
+    }
 }
 
 #[derive(Deserialize)]
@@ -497,6 +1230,18 @@ pub async fn move_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         fs::create_dir_all(parent)?;
     }
 
+    let src_is_file = src.is_file();
+    let src_bytes = if src_is_file {
+        fs::read(&src).ok()
+    } else {
+        None
+    };
+    let dst_before = if src_is_file && dst.is_file() {
+        fs::read(&dst).ok()
+    } else {
+        None
+    };
+
     if let Err(err) = fs::rename(&src, &dst) {
         // Fallback for cross-device moves of regular files
         if src.is_file() {
@@ -514,10 +1259,21 @@ pub async fn move_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         }
     }
 
+    let snap_suffix = if let Some(sb) = src_bytes.as_deref() {
+        let snap_cfg = ctx.config_snapshot().snapshots;
+        ctx.snapshots
+            .record_move_file(&snap_cfg, &src, &dst, sb, dst_before.as_deref())
+            .map(|r| format!(" [snapshot: {}]", r.id))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
     Ok(ToolOutput::ok(format!(
-        "Moved {} -> {}",
+        "Moved {} -> {}{}",
         src.display(),
-        dst.display()
+        dst.display(),
+        snap_suffix
     )))
 }
 
@@ -540,6 +1296,12 @@ pub async fn delete_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         )));
     }
 
+    let before_bytes = if resolved.is_file() {
+        fs::read(&resolved).ok()
+    } else {
+        None
+    };
+
     if params.permanent {
         if !ctx.config_snapshot().security.allow_permanent_delete {
             return Ok(ToolOutput::err(
@@ -558,16 +1320,117 @@ pub async fn delete_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
                 format!("failed to permanently remove file {}", resolved.display())
             })?;
         }
+        let snap_suffix = if let Some(b) = before_bytes.as_deref() {
+            let snap_cfg = ctx.config_snapshot().snapshots;
+            ctx.snapshots
+                .record_delete_file(&snap_cfg, &resolved, b)
+                .map(|r| format!(" [snapshot: {}]", r.id))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         return Ok(ToolOutput::ok(format!(
-            "Permanently deleted {}",
-            resolved.display()
+            "Permanently deleted {}{}",
+            resolved.display(),
+            snap_suffix
         )));
     }
 
     trash::delete(&resolved)
         .with_context(|| format!("failed to move {} to OS trash", resolved.display()))?;
+    let snap_suffix = if let Some(b) = before_bytes.as_deref() {
+        let snap_cfg = ctx.config_snapshot().snapshots;
+        ctx.snapshots
+            .record_delete_file(&snap_cfg, &resolved, b)
+            .map(|r| format!(" [snapshot: {}]", r.id))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     Ok(ToolOutput::ok(format!(
-        "Moved {} to OS trash",
-        resolved.display()
+        "Moved {} to OS trash{}",
+        resolved.display(),
+        snap_suffix
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_match_preferred() {
+        let orig = "fn main() {\n    let x = 1;\n}\n";
+        let spec = EditSpec {
+            old_text: Some("    let x = 1;"),
+            new_text: "    let x = 2;",
+            replace_all: false,
+            start_line: None,
+            end_line: None,
+        };
+        let (updated, mode) = apply_edit_operation(orig, Path::new("main.rs"), &spec).unwrap();
+        assert_eq!(mode, MatchMode::Exact);
+        assert_eq!(updated, "fn main() {\n    let x = 2;\n}\n");
+    }
+
+    #[test]
+    fn crlf_normalized_preserves_crlf() {
+        let orig = "line1\r\nline2\r\nline3\r\n";
+        let spec = EditSpec {
+            old_text: Some("line1\nline2"),
+            new_text: "line1\nline2_edited",
+            replace_all: false,
+            start_line: None,
+            end_line: None,
+        };
+        let (updated, mode) = apply_edit_operation(orig, Path::new("win.txt"), &spec).unwrap();
+        assert_eq!(mode, MatchMode::CrlfNormalized);
+        assert_eq!(updated, "line1\r\nline2_edited\r\nline3\r\n");
+    }
+
+    #[test]
+    fn indent_tolerant_rebases_indentation_safely() {
+        let orig = "def f():\n    if True:\n        x = 1\n        y = 2\n    return x\n";
+        let spec = EditSpec {
+            old_text: Some("  if True:\n      x = 1\n      y = 2"),
+            new_text: "  if True:\n      x = 10\n      y = 20",
+            replace_all: false,
+            start_line: None,
+            end_line: None,
+        };
+        let (updated, mode) = apply_edit_operation(orig, Path::new("app.py"), &spec).unwrap();
+        assert_eq!(mode, MatchMode::IndentTolerant);
+        assert_eq!(
+            updated,
+            "def f():\n    if True:\n        x = 10\n        y = 20\n    return x\n"
+        );
+    }
+
+    #[test]
+    fn indent_tolerant_rejects_ambiguous_matches() {
+        let orig = "    a = 1\n        a = 1\n";
+        let spec = EditSpec {
+            old_text: Some("a = 1"),
+            new_text: "a = 2",
+            replace_all: false,
+            start_line: None,
+            end_line: None,
+        };
+        let err = apply_edit_operation(orig, Path::new("dup.py"), &spec).unwrap_err();
+        assert!(err.contains("matched 2 times (indent-tolerant)"));
+    }
+
+    #[test]
+    fn indent_tolerant_rejects_mismatched_relative_indent() {
+        let orig = "    if ok:\n        run()\n";
+        let spec = EditSpec {
+            old_text: Some("if ok:\nrun()"),
+            new_text: "if ok:\n    run2()",
+            replace_all: false,
+            start_line: None,
+            end_line: None,
+        };
+        let err = apply_edit_operation(orig, Path::new("py.py"), &spec).unwrap_err();
+        assert!(err.contains("not found"));
+    }
 }

@@ -6,6 +6,7 @@ pub mod process;
 pub mod registry;
 pub mod sandbox;
 pub mod service;
+pub mod snapshots;
 pub mod tools;
 pub mod upstream;
 pub mod util;
@@ -16,11 +17,12 @@ use std::sync::{Arc, RwLock};
 use tokio::task::JoinHandle;
 
 use audit::AuditLogger;
-use config::{logs_dir_path, tools_dir_path, AnimaConfig};
+use config::{logs_dir_path, snapshots_dir_path, tools_dir_path, AnimaConfig};
 use grants::GrantManager;
 use mcp::{build_router, GatewayState, McpDispatcher};
 use registry::{spawn_tools_watcher, ToolRegistry};
 use sandbox::{CommandGuard, PathSandbox};
+use snapshots::SnapshotStore;
 use tools::{builtin_definitions, ToolContext};
 use upstream::UpstreamManager;
 
@@ -37,8 +39,10 @@ pub struct DaemonRuntime {
 pub fn build_runtime(home: &Path, config: AnimaConfig, watch_tools: bool) -> Result<DaemonRuntime> {
     let tools_dir = tools_dir_path(home);
     let logs_dir = logs_dir_path(home);
+    let snapshots_dir = snapshots_dir_path(home);
     std::fs::create_dir_all(&tools_dir)?;
     std::fs::create_dir_all(&logs_dir)?;
+    std::fs::create_dir_all(&snapshots_dir)?;
 
     let sandbox = Arc::new(RwLock::new(PathSandbox::new(
         &config.security.allowed_roots,
@@ -50,6 +54,7 @@ pub fn build_runtime(home: &Path, config: AnimaConfig, watch_tools: bool) -> Res
     let upstream_manager = Arc::new(UpstreamManager::new());
     let grants = GrantManager::new();
     let audit = AuditLogger::new(&logs_dir);
+    let snapshots = SnapshotStore::new(snapshots_dir);
 
     let summary = registry.reload_from_dir(&tools_dir, &config.forge.allowed_runtimes);
     if !summary.errors.is_empty() {
@@ -80,6 +85,7 @@ pub fn build_runtime(home: &Path, config: AnimaConfig, watch_tools: bool) -> Res
         upstream_manager: upstream_manager.clone(),
         grants,
         audit,
+        snapshots,
     };
 
     let dispatcher = McpDispatcher::new(ctx.clone());

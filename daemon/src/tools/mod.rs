@@ -3,6 +3,7 @@ pub mod exec;
 pub mod forge;
 pub mod fs;
 pub mod search;
+pub mod snapshots;
 
 use serde_json::Value;
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ use crate::config::AnimaConfig;
 use crate::grants::GrantManager;
 use crate::registry::{ToolDefinition, ToolLookup, ToolRegistry};
 use crate::sandbox::{CommandGuard, PathSandbox};
+use crate::snapshots::SnapshotStore;
 use crate::upstream::UpstreamManager;
 
 #[derive(Debug, Clone)]
@@ -49,6 +51,7 @@ pub struct ToolContext {
     pub upstream_manager: Arc<UpstreamManager>,
     pub grants: GrantManager,
     pub audit: AuditLogger,
+    pub snapshots: SnapshotStore,
 }
 
 impl ToolContext {
@@ -77,6 +80,11 @@ impl ToolContext {
         guard.roots().iter().any(|r| canonical.starts_with(r))
     }
 
+    pub fn roots_snapshot(&self) -> Vec<PathBuf> {
+        let guard = self.sandbox.read().unwrap();
+        guard.roots().to_vec()
+    }
+
     pub fn config_snapshot(&self) -> AnimaConfig {
         self.config.read().unwrap().clone()
     }
@@ -89,6 +97,7 @@ pub fn builtin_definitions() -> Vec<ToolDefinition> {
     defs.extend(exec::definitions());
     defs.extend(forge::definitions());
     defs.extend(capability::definitions());
+    defs.extend(snapshots::definitions());
     defs
 }
 
@@ -113,8 +122,10 @@ pub async fn dispatch_tool_call(
     let res = match lookup {
         ToolLookup::Builtin(_) => match name {
             "read_file" => fs::read_file(ctx, arguments).await,
+            "read_files" => fs::read_files(ctx, arguments).await,
             "write_file" => fs::write_file(ctx, arguments).await,
             "edit_file" => fs::edit_file(ctx, arguments).await,
+            "batch_edit" => fs::batch_edit(ctx, arguments).await,
             "list_dir" => fs::list_dir(ctx, arguments).await,
             "move_file" => fs::move_file(ctx, arguments).await,
             "delete_file" => fs::delete_file(ctx, arguments).await,
@@ -125,6 +136,9 @@ pub async fn dispatch_tool_call(
             "unforge_tool" => forge::unforge_tool(ctx, arguments).await,
             "list_forged_tools" => forge::list_forged_tools(ctx, arguments).await,
             "propose_capability" => capability::propose_capability(ctx, arguments).await,
+            "list_snapshots" => snapshots::list_snapshots(ctx, arguments).await,
+            "diff_snapshot" => snapshots::diff_snapshot(ctx, arguments).await,
+            "restore_snapshot" => snapshots::restore_snapshot(ctx, arguments).await,
             _ => anyhow::bail!("unhandled built-in tool: {name}"),
         },
         ToolLookup::Dynamic(tool) => forge::execute_dynamic_tool(ctx, &tool, arguments).await,

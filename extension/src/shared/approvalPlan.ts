@@ -6,10 +6,13 @@ import { HIGH_RISK_TOOLS, type ApprovalMode, type ParsedToolCall } from './types
  */
 export const READ_ONLY_TOOLS = new Set([
   'read_file',
+  'read_files',
   'list_dir',
   'search_code',
   'find_files',
   'list_forged_tools',
+  'list_snapshots',
+  'diff_snapshot',
 ]);
 
 export type ApprovalTier = 'instant' | 'countdown' | 'manual';

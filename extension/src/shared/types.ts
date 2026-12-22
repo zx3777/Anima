@@ -171,6 +171,45 @@ export interface CallExecutionRecord {
   timestamp: number;
 }
 
+export interface SnapshotRecord {
+  id: string;
+  timestamp_ms: number;
+  tool: string;
+  path: string;
+  from_path?: string;
+  existed: boolean;
+  dest_existed?: boolean;
+  added_lines: number;
+  removed_lines: number;
+  bytes_before: number;
+  bytes_after: number;
+  restorable: boolean;
+  skipped_reason?: string;
+  restored_from?: string;
+  stored_bytes?: number;
+}
+
+export interface SnapshotDiffResponse {
+  ok: boolean;
+  record?: SnapshotRecord;
+  mode?: 'change' | 'current';
+  diff?: string;
+  truncated?: boolean;
+  available?: boolean;
+  note?: string;
+  error?: string;
+}
+
+export interface SnapshotRestoreResponse {
+  ok: boolean;
+  restored_id?: string;
+  backup_snapshot_id?: string;
+  path?: string;
+  from_path?: string;
+  message?: string;
+  error?: string;
+}
+
 export interface DaemonSnapshot {
   status: ConnectionStatus;
   error?: string;
@@ -195,7 +234,11 @@ export type RuntimeRequest =
   | { type: 'ANIMA_SAVE_SETTINGS'; settings: Partial<BridgeSettings> }
   | { type: 'ANIMA_APPROVE_GRANT'; id: string }
   | { type: 'ANIMA_DENY_GRANT'; id: string }
-  | { type: 'ANIMA_GET_AUDIT'; limit?: number };
+  | { type: 'ANIMA_GET_AUDIT'; limit?: number }
+  | { type: 'ANIMA_LIST_SNAPSHOTS'; limit?: number; path?: string }
+  | { type: 'ANIMA_GET_SNAPSHOT_DIFF'; id: string; mode?: 'change' | 'current' }
+  | { type: 'ANIMA_RESTORE_SNAPSHOT'; id: string }
+  | { type: 'ANIMA_CLEAR_SNAPSHOTS' };
 
 export type RuntimeBroadcast =
   | { type: 'ANIMA_STATE_UPDATED'; snapshot: DaemonSnapshot }

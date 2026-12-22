@@ -265,7 +265,7 @@ export const ANIMA_SHADOW_CSS = `
 
 .anima-tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 4px;
   padding: 8px 10px;
   background: var(--anima-surface);
@@ -276,9 +276,9 @@ export const ANIMA_SHADOW_CSS = `
   border: none;
   background: transparent;
   color: var(--anima-text-muted);
-  padding: 6px 8px;
+  padding: 6px 4px;
   border-radius: 8px;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -643,5 +643,114 @@ export const ANIMA_SHADOW_CSS = `
   gap: 10px;
   padding: 5px 0;
   font-size: 12px;
+}
+
+.anima-diff-box {
+  margin-top: 8px;
+  border: 1px solid var(--anima-border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--anima-pre-bg, var(--anima-subbox-bg));
+}
+
+.anima-diff-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--anima-border);
+  font-size: 11px;
+  color: var(--anima-text-muted);
+}
+
+.anima-diff-pre {
+  margin: 0;
+  padding: 6px 0;
+  max-height: 260px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.anima-diff-line {
+  display: block;
+  padding: 0 8px;
+  white-space: pre;
+}
+
+.anima-diff-line.add {
+  background: rgba(16, 185, 129, 0.16);
+  color: #047857;
+}
+
+.anima-diff-line.del {
+  background: rgba(239, 68, 68, 0.14);
+  color: #b91c1c;
+}
+
+.anima-diff-line.hunk {
+  background: rgba(14, 165, 233, 0.12);
+  color: #0369a1;
+  font-weight: 600;
+}
+
+.anima-diff-line.meta {
+  color: var(--anima-text-muted);
+}
+
+:host([data-theme='dark']) .anima-diff-line.add {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+}
+
+:host([data-theme='dark']) .anima-diff-line.del {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+}
+
+:host([data-theme='dark']) .anima-diff-line.hunk {
+  background: rgba(56, 189, 248, 0.18);
+  color: #7dd3fc;
+}
+
+.anima-stat-add {
+  color: #059669;
+  font-weight: 600;
+}
+
+.anima-stat-del {
+  color: #dc2626;
+  font-weight: 600;
+}
+
+:host([data-theme='dark']) .anima-stat-add {
+  color: #34d399;
+}
+
+:host([data-theme='dark']) .anima-stat-del {
+  color: #f87171;
+}
+
+.anima-snap-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  word-break: break-all;
+  color: var(--anima-text-strong);
+  margin-top: 4px;
+}
+
+.anima-snap-confirm {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--anima-warn-bg);
+  border: 1px solid var(--anima-warn-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
 }
 `;

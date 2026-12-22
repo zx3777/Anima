@@ -6,6 +6,9 @@ import {
   DEFAULT_BRIDGE_SETTINGS,
   type AnimaTool,
   type AuditEntry,
+  type SnapshotDiffResponse,
+  type SnapshotRecord,
+  type SnapshotRestoreResponse,
   type BridgeSettings,
   type DaemonSnapshot,
   type GrantApprovalResult,
@@ -420,6 +423,52 @@ async function handleMessage(msg: RuntimeRequest): Promise<unknown> {
       }
       const data = (await res.json()) as { entries?: AuditEntry[] };
       return { ok: true, entries: data.entries ?? [] };
+    }
+
+    case 'ANIMA_LIST_SNAPSHOTS': {
+      const params = new URLSearchParams();
+      if (msg.limit !== undefined) params.set('limit', String(msg.limit));
+      if (msg.path) params.set('path', msg.path);
+      const qs = params.toString();
+      const res = await daemonFetch(`/api/snapshots${qs ? `?${qs}` : ''}`);
+      if (!res.ok) {
+        return { ok: false, error: `Snapshots HTTP ${res.status}` };
+      }
+      const data = (await res.json()) as { ok?: boolean; snapshots?: SnapshotRecord[]; error?: string };
+      return { ok: true, snapshots: data.snapshots ?? [] };
+    }
+
+    case 'ANIMA_GET_SNAPSHOT_DIFF': {
+      const mode = msg.mode ?? 'change';
+      const res = await daemonFetch(
+        `/api/snapshots/${encodeURIComponent(msg.id)}/diff?mode=${encodeURIComponent(mode)}`,
+      );
+      const data = (await res.json()) as SnapshotDiffResponse;
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error ?? `Diff HTTP ${res.status}` };
+      }
+      return data;
+    }
+
+    case 'ANIMA_RESTORE_SNAPSHOT': {
+      const res = await daemonFetch(
+        `/api/snapshots/${encodeURIComponent(msg.id)}/restore`,
+        { method: 'POST' },
+      );
+      const data = (await res.json()) as SnapshotRestoreResponse;
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error ?? `Restore HTTP ${res.status}` };
+      }
+      return data;
+    }
+
+    case 'ANIMA_CLEAR_SNAPSHOTS': {
+      const res = await daemonFetch('/api/snapshots/clear', { method: 'POST' });
+      const data = (await res.json()) as { ok?: boolean; cleared?: number; error?: string };
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error ?? `Clear snapshots HTTP ${res.status}` };
+      }
+      return { ok: true, cleared: data.cleared ?? 0 };
     }
   }
 }

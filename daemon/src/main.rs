@@ -29,7 +29,7 @@ browser extension, which inserts the tool instructions into the chat page,
 executes the calls the model emits, and feeds results back to it.
 
 WHAT IT SERVES
-  Built-in (13)  atomic filesystem edits with unified diffs, .gitignore-aware
+  Built-in (18)  atomic filesystem edits with unified diffs, .gitignore-aware
                  code and file search, a bounded command runner, the tool
                  forge, and the chat-driven capability request
   Forged         your own scripts under <home>/tools/*.toml, reloaded about

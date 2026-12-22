@@ -13,6 +13,7 @@ pub struct AnimaConfig {
     pub security: SecurityConfig,
     pub exec: ExecConfig,
     pub forge: ForgeConfig,
+    pub snapshots: SnapshotsConfig,
     pub upstreams: Vec<UpstreamConfig>,
 }
 
@@ -119,6 +120,27 @@ impl Default for ForgeConfig {
     }
 }
 
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnapshotsConfig {
+    pub enabled: bool,
+    pub max_entries: usize,
+    pub max_total_bytes: usize,
+    pub max_file_bytes: usize,
+}
+
+impl Default for SnapshotsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_entries: 100,
+            max_total_bytes: 50 * 1024 * 1024,
+            max_file_bytes: 2 * 1024 * 1024,
+        }
+    }
+}
+
 pub fn default_allowed_roots() -> Vec<String> {
     if let Ok(cwd) = std::env::current_dir() {
         return vec![cwd.to_string_lossy().to_string()];
@@ -178,6 +200,10 @@ pub fn tools_dir_path(home: &Path) -> PathBuf {
 
 pub fn logs_dir_path(home: &Path) -> PathBuf {
     home.join("logs")
+}
+
+pub fn snapshots_dir_path(home: &Path) -> PathBuf {
+    home.join("snapshots")
 }
 
 pub fn save_config(home: &Path, cfg: &AnimaConfig) -> Result<()> {
