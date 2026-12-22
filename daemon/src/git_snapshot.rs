@@ -58,6 +58,8 @@ build/
 ";
 
 const REAL_REPO_SHADOW_EXCLUDE: &str = ".git/\n";
+const NESTED_GIT_MAX_REPOS: usize = 8;
+const NESTED_GIT_WALK_BUDGET: usize = 2_048;
 
 type ShadowLockMap = std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>;
 
@@ -101,12 +103,16 @@ pub struct ExecSnapshotOutcome {
     pub skipped_note: Option<String>,
 }
 
-pub struct GitSnapshotSession {
+struct SingleRepoSession {
     work_tree_raw: PathBuf,
     work_tree_git: PathBuf,
     shadow_dir_git: PathBuf,
     real_git_objects: Option<PathBuf>,
     before_tree: String,
+}
+
+pub struct GitSnapshotSession {
+    repos: Vec<SingleRepoSession>,
     timeout: Duration,
     cold_timeout: Duration,
     compression: u8,
@@ -242,6 +248,104 @@ fn find_snapshot_root(cwd: &Path, allowed_roots: &[PathBuf]) -> (PathBuf, Option
     }
 
     (stop_at.to_path_buf(), None)
+}
+
+fn is_skipped_nested_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | "target"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".nuxt"
+            | ".cache"
+            | ".idea"
+    )
+}
+
+fn find_nested_git_repos(parent_root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut found: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut visited: usize = 0;
+
+    let Ok(level1) = fs::read_dir(parent_root) else {
+        return found;
+    };
+    let mut level1_dirs: Vec<PathBuf> = Vec::new();
+    for entry in level1.flatten() {
+        visited += 1;
+        if visited > NESTED_GIT_WALK_BUDGET {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if is_skipped_nested_dir_name(&name.to_string_lossy()) {
+            continue;
+        }
+        level1_dirs.push(entry.path());
+    }
+    level1_dirs.sort();
+
+    let mut pending_level2: Vec<PathBuf> = Vec::new();
+    for dir in level1_dirs {
+        let objects = dir.join(".git").join("objects");
+        if objects.is_dir() {
+            found.push((dir, objects));
+            if found.len() >= NESTED_GIT_MAX_REPOS {
+                return found;
+            }
+        } else {
+            pending_level2.push(dir);
+        }
+    }
+
+    for dir in pending_level2 {
+        if found.len() >= NESTED_GIT_MAX_REPOS || visited > NESTED_GIT_WALK_BUDGET {
+            break;
+        }
+        let Ok(level2) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut sub_dirs: Vec<PathBuf> = Vec::new();
+        for entry in level2.flatten() {
+            visited += 1;
+            if visited > NESTED_GIT_WALK_BUDGET {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if is_skipped_nested_dir_name(&name.to_string_lossy()) {
+                continue;
+            }
+            sub_dirs.push(entry.path());
+        }
+        sub_dirs.sort();
+        for sub in sub_dirs {
+            let objects = sub.join(".git").join("objects");
+            if objects.is_dir() {
+                found.push((sub, objects));
+                if found.len() >= NESTED_GIT_MAX_REPOS {
+                    return found;
+                }
+            }
+        }
+    }
+
+    found
 }
 
 fn dir_size_exceeds(root: &Path, max_bytes: u64, max_entries: usize) -> bool {
@@ -556,15 +660,16 @@ impl GitSnapshotSession {
         }
 
         let roots = ctx.roots_snapshot();
-        let (work_tree_raw, real_git_objects_raw) = find_snapshot_root(cwd, &roots);
-        let work_tree_git = strip_windows_verbatim_prefix(&work_tree_raw);
-        let real_git_objects = real_git_objects_raw
-            .as_deref()
-            .map(strip_windows_verbatim_prefix);
+        let (root_raw, root_git_objects) = find_snapshot_root(cwd, &roots);
+        let is_non_git_parent = root_git_objects.is_none();
+        let mut targets = vec![(root_raw.clone(), root_git_objects)];
+        if is_non_git_parent {
+            for (nested_dir, nested_objects) in find_nested_git_repos(&root_raw) {
+                targets.push((nested_dir, Some(nested_objects)));
+            }
+        }
 
         let shadow_base = ctx.home_dir.join("shadow-git");
-        let hash = fnv1a_hex(&work_tree_git.to_string_lossy().to_ascii_lowercase());
-        let shadow_dir_git = strip_windows_verbatim_prefix(&shadow_base.join(hash));
         let timeout = Duration::from_millis(snap_cfg.exec_snapshot_timeout_ms.clamp(500, 15_000));
         let cold_timeout =
             Duration::from_millis(snap_cfg.exec_snapshot_cold_timeout_ms.clamp(500, 120_000))
@@ -574,35 +679,59 @@ impl GitSnapshotSession {
         let max_walk_entries = snap_cfg.exec_shadow_max_objects.max(256);
         let reuse_index = snap_cfg.exec_snapshot_reuse_index;
 
-        let created_fresh = ensure_shadow_repo(
-            &shadow_dir_git,
-            real_git_objects.is_some(),
-            cold_timeout,
-            max_object_bytes,
-            max_walk_entries,
-        )
-        .await?;
+        let mut repos = Vec::with_capacity(targets.len());
+        for (work_tree_raw, real_git_objects_raw) in targets {
+            let work_tree_git = strip_windows_verbatim_prefix(&work_tree_raw);
+            let real_git_objects = real_git_objects_raw
+                .as_deref()
+                .map(strip_windows_verbatim_prefix);
+            let hash = fnv1a_hex(&work_tree_git.to_string_lossy().to_ascii_lowercase());
+            let shadow_dir_git = strip_windows_verbatim_prefix(&shadow_base.join(hash));
 
-        let before_tree = capture_tree_oid(
-            &shadow_dir_git,
-            &work_tree_git,
-            real_git_objects.as_deref(),
-            CaptureOpts {
-                timeout,
+            let Some(created_fresh) = ensure_shadow_repo(
+                &shadow_dir_git,
+                real_git_objects.is_some(),
                 cold_timeout,
-                is_cold_hint: created_fresh,
-                compression,
-                reuse_index,
-            },
-        )
-        .await?;
+                max_object_bytes,
+                max_walk_entries,
+            )
+            .await
+            else {
+                continue;
+            };
+
+            let Some(before_tree) = capture_tree_oid(
+                &shadow_dir_git,
+                &work_tree_git,
+                real_git_objects.as_deref(),
+                CaptureOpts {
+                    timeout,
+                    cold_timeout,
+                    is_cold_hint: created_fresh,
+                    compression,
+                    reuse_index,
+                },
+            )
+            .await
+            else {
+                continue;
+            };
+
+            repos.push(SingleRepoSession {
+                work_tree_raw,
+                work_tree_git,
+                shadow_dir_git,
+                real_git_objects,
+                before_tree,
+            });
+        }
+
+        if repos.is_empty() {
+            return None;
+        }
 
         Some(Self {
-            work_tree_raw,
-            work_tree_git,
-            shadow_dir_git,
-            real_git_objects,
-            before_tree,
+            repos,
             timeout,
             cold_timeout,
             compression,
@@ -616,63 +745,76 @@ impl GitSnapshotSession {
         snap_cfg: &SnapshotsConfig,
         turn: Option<&SnapshotTurn>,
     ) -> Option<ExecSnapshotOutcome> {
-        let after_tree = capture_tree_oid(
-            &self.shadow_dir_git,
-            &self.work_tree_git,
-            self.real_git_objects.as_deref(),
-            CaptureOpts {
-                timeout: self.timeout,
-                cold_timeout: self.cold_timeout,
-                is_cold_hint: false,
-                compression: self.compression,
-                reuse_index: self.reuse_index,
-            },
-        )
-        .await?;
+        let mut all_changes: Vec<(usize, GitDiffEntry)> = Vec::new();
+        for (idx, repo) in self.repos.iter().enumerate() {
+            let Some(after_tree) = capture_tree_oid(
+                &repo.shadow_dir_git,
+                &repo.work_tree_git,
+                repo.real_git_objects.as_deref(),
+                CaptureOpts {
+                    timeout: self.timeout,
+                    cold_timeout: self.cold_timeout,
+                    is_cold_hint: false,
+                    compression: self.compression,
+                    reuse_index: self.reuse_index,
+                },
+            )
+            .await
+            else {
+                continue;
+            };
 
-        if after_tree == self.before_tree {
-            return None;
+            if after_tree == repo.before_tree {
+                continue;
+            }
+
+            let Some(diff_raw) = run_git_bytes(
+                &repo.shadow_dir_git,
+                None,
+                None,
+                repo.real_git_objects.as_deref(),
+                &[
+                    "diff-tree",
+                    "-r",
+                    "--raw",
+                    "--no-renames",
+                    "-z",
+                    &repo.before_tree,
+                    &after_tree,
+                ],
+                self.timeout,
+                self.compression,
+            )
+            .await
+            else {
+                continue;
+            };
+
+            for entry in parse_diff_tree_raw_z(&diff_raw) {
+                all_changes.push((idx, entry));
+            }
         }
 
-        let diff_raw = run_git_bytes(
-            &self.shadow_dir_git,
-            None,
-            None,
-            self.real_git_objects.as_deref(),
-            &[
-                "diff-tree",
-                "-r",
-                "--raw",
-                "--no-renames",
-                "-z",
-                &self.before_tree,
-                &after_tree,
-            ],
-            self.timeout,
-            self.compression,
-        )
-        .await?;
-
-        let entries = parse_diff_tree_raw_z(&diff_raw);
-        if entries.is_empty() {
+        if all_changes.is_empty() {
             return None;
         }
 
         let max_files = snap_cfg.exec_snapshot_max_files.max(1);
-        if entries.len() > max_files {
+        if all_changes.len() > max_files {
             return Some(ExecSnapshotOutcome {
                 recorded_count: 0,
                 skipped_note: Some(format!(
                     "[snapshots: skipped ({} files changed, exceeds exec_snapshot_max_files={})]",
-                    entries.len(),
+                    all_changes.len(),
                     max_files
                 )),
             });
         }
 
         let mut recorded_count = 0usize;
-        for entry in entries {
-            let candidate = self.work_tree_raw.join(&entry.rel_path);
+        for (idx, entry) in all_changes {
+            let repo = &self.repos[idx];
+            let candidate = repo.work_tree_raw.join(&entry.rel_path);
             let canonical = ctx
                 .resolve_for_write(&candidate.to_string_lossy())
                 .unwrap_or(candidate);
@@ -700,10 +842,10 @@ impl GitSnapshotSession {
                 }
                 GitChangeKind::Modified => {
                     let before_bytes = run_git_bytes(
-                        &self.shadow_dir_git,
+                        &repo.shadow_dir_git,
                         None,
                         None,
-                        self.real_git_objects.as_deref(),
+                        repo.real_git_objects.as_deref(),
                         &["cat-file", "blob", &entry.old_oid],
                         self.timeout,
                         self.compression,
@@ -732,10 +874,10 @@ impl GitSnapshotSession {
                 }
                 GitChangeKind::Deleted => {
                     let before_opt = run_git_bytes(
-                        &self.shadow_dir_git,
+                        &repo.shadow_dir_git,
                         None,
                         None,
-                        self.real_git_objects.as_deref(),
+                        repo.real_git_objects.as_deref(),
                         &["cat-file", "blob", &entry.old_oid],
                         self.timeout,
                         self.compression,
