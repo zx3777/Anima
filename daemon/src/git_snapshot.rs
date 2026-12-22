@@ -1,15 +1,14 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 use crate::config::SnapshotsConfig;
 use crate::snapshots::SnapshotTurn;
 use crate::tools::ToolContext;
-
-const SHADOW_MAX_OBJECT_BYTES: u64 = 100 * 1024 * 1024;
-const SHADOW_SIZE_WALK_LIMIT: usize = 8_192;
 
 const DEFAULT_SHADOW_EXCLUDE: &str = "\
 .git/
@@ -60,10 +59,16 @@ build/
 
 const REAL_REPO_SHADOW_EXCLUDE: &str = ".git/\n";
 
-static SHADOW_INIT_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+type ShadowLockMap = std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>;
 
-fn shadow_init_lock() -> &'static tokio::sync::Mutex<()> {
-    SHADOW_INIT_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+static SHADOW_REPO_LOCKS: std::sync::OnceLock<ShadowLockMap> = std::sync::OnceLock::new();
+
+fn shadow_repo_lock(shadow_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let map_lock = SHADOW_REPO_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(shadow_dir.to_path_buf())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 struct TempFileGuard(PathBuf);
@@ -71,6 +76,9 @@ struct TempFileGuard(PathBuf);
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+        let mut lock_os = self.0.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let _ = fs::remove_file(PathBuf::from(lock_os));
     }
 }
 
@@ -100,6 +108,9 @@ pub struct GitSnapshotSession {
     real_git_objects: Option<PathBuf>,
     before_tree: String,
     timeout: Duration,
+    cold_timeout: Duration,
+    compression: u8,
+    reuse_index: bool,
 }
 
 /// Conservative fast-path filter that skips before/after tree snapshots for
@@ -233,12 +244,12 @@ fn find_snapshot_root(cwd: &Path, allowed_roots: &[PathBuf]) -> (PathBuf, Option
     (stop_at.to_path_buf(), None)
 }
 
-fn dir_size_exceeds(root: &Path, max_bytes: u64) -> bool {
+fn dir_size_exceeds(root: &Path, max_bytes: u64, max_entries: usize) -> bool {
     let mut total: u64 = 0;
     let mut visited: usize = 0;
     for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
         visited += 1;
-        if visited > SHADOW_SIZE_WALK_LIMIT {
+        if visited > max_entries {
             return true;
         }
         if entry.file_type().is_file() {
@@ -261,6 +272,7 @@ async fn run_git_bytes(
     alternates: Option<&Path>,
     args: &[&str],
     timeout: Duration,
+    compression: u8,
 ) -> Option<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.arg("-c")
@@ -274,7 +286,7 @@ async fn run_git_bytes(
         .arg("-c")
         .arg("core.fsmonitor=false")
         .arg("-c")
-        .arg("core.compression=0");
+        .arg(format!("core.compression={compression}"));
     if work_tree.is_some() {
         cmd.arg("-c").arg("core.bare=false");
     }
@@ -327,14 +339,19 @@ async fn ensure_shadow_repo(
     shadow_dir: &Path,
     has_real_git: bool,
     timeout: Duration,
-) -> Option<()> {
-    let _lock = shadow_init_lock().lock().await;
+    max_object_bytes: u64,
+    max_walk_entries: usize,
+) -> Option<bool> {
+    let repo_lock = shadow_repo_lock(shadow_dir);
+    let _lock = repo_lock.lock().await;
     let objects_dir = shadow_dir.join("objects");
-    if objects_dir.is_dir() && dir_size_exceeds(&objects_dir, SHADOW_MAX_OBJECT_BYTES) {
+    let mut created_fresh = false;
+    if objects_dir.is_dir() && dir_size_exceeds(&objects_dir, max_object_bytes, max_walk_entries) {
         let _ = fs::remove_dir_all(shadow_dir);
     }
 
     if !shadow_dir.join("HEAD").is_file() {
+        created_fresh = true;
         fs::create_dir_all(shadow_dir).ok()?;
         let mut init_cmd = Command::new("git");
         init_cmd
@@ -365,35 +382,36 @@ async fn ensure_shadow_repo(
         DEFAULT_SHADOW_EXCLUDE
     };
     let _ = fs::write(info_dir.join("exclude"), exclude_content);
-    Some(())
+    Some(created_fresh)
 }
 
-async fn capture_tree_oid(
+async fn capture_tree_oid_with_index(
     shadow_dir: &Path,
     work_tree: &Path,
+    idx_path: &Path,
     alternates: Option<&Path>,
     timeout: Duration,
+    compression: u8,
 ) -> Option<String> {
-    let idx_path = shadow_dir.join(format!("tmp_idx_{}", uuid::Uuid::new_v4().simple()));
-    let _guard = TempFileGuard(idx_path.clone());
-
     run_git_bytes(
         shadow_dir,
         Some(work_tree),
-        Some(&idx_path),
+        Some(idx_path),
         alternates,
         &["add", "-A"],
         timeout,
+        compression,
     )
     .await?;
 
     let out = run_git_bytes(
         shadow_dir,
         Some(work_tree),
-        Some(&idx_path),
+        Some(idx_path),
         alternates,
         &["write-tree"],
         timeout,
+        compression,
     )
     .await?;
 
@@ -403,6 +421,88 @@ async fn capture_tree_oid(
     } else {
         None
     }
+}
+
+#[derive(Clone, Copy)]
+struct CaptureOpts {
+    timeout: Duration,
+    cold_timeout: Duration,
+    is_cold_hint: bool,
+    compression: u8,
+    reuse_index: bool,
+}
+
+async fn capture_tree_oid(
+    shadow_dir: &Path,
+    work_tree: &Path,
+    alternates: Option<&Path>,
+    opts: CaptureOpts,
+) -> Option<String> {
+    if !opts.reuse_index {
+        let idx_path = shadow_dir.join(format!("tmp_idx_{}", uuid::Uuid::new_v4().simple()));
+        let _guard = TempFileGuard(idx_path.clone());
+        let eff_timeout = if opts.is_cold_hint {
+            opts.cold_timeout
+        } else {
+            opts.timeout
+        };
+        return capture_tree_oid_with_index(
+            shadow_dir,
+            work_tree,
+            &idx_path,
+            alternates,
+            eff_timeout,
+            opts.compression,
+        )
+        .await;
+    }
+
+    let repo_lock = shadow_repo_lock(shadow_dir);
+    let _lock = repo_lock.lock().await;
+
+    let idx_path = shadow_dir.join("index");
+    let lock_path = shadow_dir.join("index.lock");
+    let _ = fs::remove_file(&lock_path);
+
+    let had_index = idx_path.is_file();
+    let eff_timeout = if !had_index || opts.is_cold_hint {
+        opts.cold_timeout
+    } else {
+        opts.timeout
+    };
+    let started = Instant::now();
+    let first = capture_tree_oid_with_index(
+        shadow_dir,
+        work_tree,
+        &idx_path,
+        alternates,
+        eff_timeout,
+        opts.compression,
+    )
+    .await;
+    if first.is_some() {
+        return first;
+    }
+
+    let _ = fs::remove_file(&lock_path);
+    if had_index && started.elapsed() < eff_timeout / 2 {
+        let _ = fs::remove_file(&idx_path);
+        let retry = capture_tree_oid_with_index(
+            shadow_dir,
+            work_tree,
+            &idx_path,
+            alternates,
+            opts.cold_timeout,
+            opts.compression,
+        )
+        .await;
+        if retry.is_none() {
+            let _ = fs::remove_file(&lock_path);
+        }
+        return retry;
+    }
+
+    None
 }
 
 /// Parses `git diff-tree -r --raw --no-renames -z <tree_a> <tree_b>` output.
@@ -466,14 +566,34 @@ impl GitSnapshotSession {
         let hash = fnv1a_hex(&work_tree_git.to_string_lossy().to_ascii_lowercase());
         let shadow_dir_git = strip_windows_verbatim_prefix(&shadow_base.join(hash));
         let timeout = Duration::from_millis(snap_cfg.exec_snapshot_timeout_ms.clamp(500, 15_000));
+        let cold_timeout =
+            Duration::from_millis(snap_cfg.exec_snapshot_cold_timeout_ms.clamp(500, 120_000))
+                .max(timeout);
+        let compression = snap_cfg.exec_snapshot_compression.min(9);
+        let max_object_bytes = snap_cfg.exec_shadow_max_bytes.max(1024 * 1024);
+        let max_walk_entries = snap_cfg.exec_shadow_max_objects.max(256);
+        let reuse_index = snap_cfg.exec_snapshot_reuse_index;
 
-        ensure_shadow_repo(&shadow_dir_git, real_git_objects.is_some(), timeout).await?;
+        let created_fresh = ensure_shadow_repo(
+            &shadow_dir_git,
+            real_git_objects.is_some(),
+            cold_timeout,
+            max_object_bytes,
+            max_walk_entries,
+        )
+        .await?;
 
         let before_tree = capture_tree_oid(
             &shadow_dir_git,
             &work_tree_git,
             real_git_objects.as_deref(),
-            timeout,
+            CaptureOpts {
+                timeout,
+                cold_timeout,
+                is_cold_hint: created_fresh,
+                compression,
+                reuse_index,
+            },
         )
         .await?;
 
@@ -484,6 +604,9 @@ impl GitSnapshotSession {
             real_git_objects,
             before_tree,
             timeout,
+            cold_timeout,
+            compression,
+            reuse_index,
         })
     }
 
@@ -497,7 +620,13 @@ impl GitSnapshotSession {
             &self.shadow_dir_git,
             &self.work_tree_git,
             self.real_git_objects.as_deref(),
-            self.timeout,
+            CaptureOpts {
+                timeout: self.timeout,
+                cold_timeout: self.cold_timeout,
+                is_cold_hint: false,
+                compression: self.compression,
+                reuse_index: self.reuse_index,
+            },
         )
         .await?;
 
@@ -520,6 +649,7 @@ impl GitSnapshotSession {
                 &after_tree,
             ],
             self.timeout,
+            self.compression,
         )
         .await?;
 
@@ -576,6 +706,7 @@ impl GitSnapshotSession {
                         self.real_git_objects.as_deref(),
                         &["cat-file", "blob", &entry.old_oid],
                         self.timeout,
+                        self.compression,
                     )
                     .await;
                     let after_res = fs::read(&canonical);
@@ -607,6 +738,7 @@ impl GitSnapshotSession {
                         self.real_git_objects.as_deref(),
                         &["cat-file", "blob", &entry.old_oid],
                         self.timeout,
+                        self.compression,
                     )
                     .await;
                     let Some(before) = before_opt else {
