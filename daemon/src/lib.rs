@@ -86,6 +86,7 @@ pub fn build_runtime(home: &Path, config: AnimaConfig, watch_tools: bool) -> Res
         grants,
         audit,
         snapshots,
+        current_turn: None,
     };
 
     let dispatcher = McpDispatcher::new(ctx.clone());

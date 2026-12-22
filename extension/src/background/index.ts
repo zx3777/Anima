@@ -9,6 +9,7 @@ import {
   type SnapshotDiffResponse,
   type SnapshotRecord,
   type SnapshotRestoreResponse,
+  type SnapshotTurnRestoreResponse,
   type BridgeSettings,
   type DaemonSnapshot,
   type GrantApprovalResult,
@@ -375,7 +376,8 @@ async function handleMessage(msg: RuntimeRequest): Promise<unknown> {
       if (!client || !client.isOpen()) {
         throw new Error('Not connected to Anima daemon');
       }
-      const res = await client.callTool(msg.name, msg.arguments);
+      const meta = msg.turn ? { turn_id: msg.turn.turn_id, turn_round: msg.turn.turn_round } : undefined;
+      const res = await client.callTool(msg.name, msg.arguments, undefined, meta);
       const text = (res.content ?? [])
         .map(c => c.text ?? JSON.stringify(c))
         .join('\n');
@@ -434,8 +436,19 @@ async function handleMessage(msg: RuntimeRequest): Promise<unknown> {
       if (!res.ok) {
         return { ok: false, error: `Snapshots HTTP ${res.status}` };
       }
-      const data = (await res.json()) as { ok?: boolean; snapshots?: SnapshotRecord[]; error?: string };
-      return { ok: true, snapshots: data.snapshots ?? [] };
+      const data = (await res.json()) as {
+        ok?: boolean;
+        snapshots?: SnapshotRecord[];
+        total?: number;
+        max_entries?: number;
+        error?: string;
+      };
+      return {
+        ok: true,
+        snapshots: data.snapshots ?? [],
+        total: data.total ?? data.snapshots?.length ?? 0,
+        maxEntries: data.max_entries,
+      };
     }
 
     case 'ANIMA_GET_SNAPSHOT_DIFF': {
@@ -460,6 +473,34 @@ async function handleMessage(msg: RuntimeRequest): Promise<unknown> {
         return { ok: false, error: data.error ?? `Restore HTTP ${res.status}` };
       }
       return data;
+    }
+
+    case 'ANIMA_RESTORE_TURN': {
+      const res = await daemonFetch(
+        `/api/snapshots/turn/${encodeURIComponent(msg.turnId)}/restore`,
+        { method: 'POST' },
+      );
+      const data = (await res.json()) as SnapshotTurnRestoreResponse;
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error ?? `Turn restore HTTP ${res.status}` };
+      }
+      return data;
+    }
+
+    case 'ANIMA_SET_TURN_SUMMARY': {
+      const res = await daemonFetch(
+        `/api/snapshots/turn/${encodeURIComponent(msg.turnId)}/summary`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ summary: msg.summary }),
+        },
+      );
+      if (!res.ok) {
+        return { ok: false, error: `Turn summary HTTP ${res.status}` };
+      }
+      const data = (await res.json()) as { ok?: boolean; updated?: number; error?: string };
+      return { ok: Boolean(data.ok), updated: data.updated ?? 0 };
     }
 
     case 'ANIMA_CLEAR_SNAPSHOTS': {

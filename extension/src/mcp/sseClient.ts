@@ -141,8 +141,13 @@ export class AnimaSseClient implements McpTransportClient {
     name: string,
     args: Record<string, unknown>,
     timeoutMs = 120000,
+    meta?: Record<string, unknown>,
   ): Promise<McpCallResult> {
-    const res = (await this.request('tools/call', { name, arguments: args }, timeoutMs)) as McpCallResult;
+    const params: Record<string, unknown> = { name, arguments: args };
+    if (meta && Object.keys(meta).length > 0) {
+      params._meta = meta;
+    }
+    const res = (await this.request('tools/call', params, timeoutMs)) as McpCallResult;
     return res ?? { content: [], isError: false };
   }
 

@@ -236,6 +236,14 @@ El envío automático solo se dispara si el compositor estaba **efectivamente va
 - **Settings → Language** cambia la extensión entre English, 繁體中文, 简体中文 y Español. Por defecto sigue al navegador, asignando `zh-HK` y `zh-MO` a caracteres tradicionales junto con `zh-TW`.
 - **Settings → Versiones** lista las versiones de la **extensión** y del **daemon** e indica si coinciden; la cabecera de la barra lateral y el popup muestran el mismo par de un vistazo. Una discrepancia se señala explícitamente — lo habitual es un `pnpm build` que no se ha recogido con **↻ recargar** en `chrome://extensions/`, o un daemon al que le falta `anima restart`.
 
+### Reglas personalizadas / Prompt del sistema
+
+**Settings → Custom Rules / System Prompt (optional)** te permite añadir tus propias reglas de seguridad, convenciones de código o instrucciones de flujo de trabajo sin tocar el daemon. Déjalo vacío para desactivarlo: no se inyecta ninguna etiqueta `<anima_custom_rules>` ni `<anima_reminder>`.
+
+- **Inyección inicial:** al pulsar **Insert Tools**, si hay reglas escritas, se añaden al final del catálogo dentro de `<anima_custom_rules>...</anima_custom_rules>` y el contador de rondas se reinicia a `0`.
+- **Reinserción manual:** cuando el campo no está vacío, aparece un botón **Insert Rules** en el pie de la barra lateral para insertar solo el bloque `<anima_custom_rules>` en el compositor cuando lo necesites (reiniciando también el contador).
+- **Recordatorios periódicos:** **Auto-remind every N tool rounds** admite `0`–`100` (por defecto `0`). `0` envía las reglas solo al insertar herramientas inicialmente. Con `N > 0`, cada `N` rondas normales de resultado de herramienta (excluyendo respuestas de autocorrección `parse-error`), se añade un bloque `<anima_reminder>...</anima_reminder>` al `<anima_result>` indicando al modelo que siga las reglas sin confirmar aparte. Cambiar de conversación reinicia el contador.
+
 ### Protocolo resiliente de llamadas
 
 Los editores web de chat suelen alterar el Markdown de las respuestas (eliminan `\"`, convierten `__name__` en negrita `name`, introducen `&nbsp;` / caracteres de ancho cero o emiten JSON incompleto durante el streaming). Anima blinda toda la cadena:

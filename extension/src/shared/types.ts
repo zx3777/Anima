@@ -193,6 +193,14 @@ export interface SnapshotRecord {
   skipped_reason?: string;
   restored_from?: string;
   stored_bytes?: number;
+  turn_id?: string;
+  turn_round?: number;
+  turn_summary?: string;
+}
+
+export interface SnapshotTurnMeta {
+  turn_id: string;
+  turn_round?: number;
 }
 
 export interface SnapshotDiffResponse {
@@ -216,6 +224,16 @@ export interface SnapshotRestoreResponse {
   error?: string;
 }
 
+export interface SnapshotTurnRestoreResponse {
+  ok: boolean;
+  turn_id?: string;
+  restored_count?: number;
+  skipped_count?: number;
+  errors?: string[];
+  message?: string;
+  error?: string;
+}
+
 export interface DaemonSnapshot {
   status: ConnectionStatus;
   error?: string;
@@ -234,7 +252,7 @@ export type RuntimeRequest =
   | { type: 'ANIMA_RECONNECT'; settings?: Partial<BridgeSettings> }
   | { type: 'ANIMA_DISCONNECT' }
   | { type: 'ANIMA_REFRESH_TOOLS' }
-  | { type: 'ANIMA_CALL_TOOL'; name: string; arguments: Record<string, unknown> }
+  | { type: 'ANIMA_CALL_TOOL'; name: string; arguments: Record<string, unknown>; turn?: SnapshotTurnMeta }
   | { type: 'ANIMA_ROUTE_TOOLS'; query: string; topK: number; alwaysInclude: string[] }
   | { type: 'ANIMA_GET_SETTINGS' }
   | { type: 'ANIMA_SAVE_SETTINGS'; settings: Partial<BridgeSettings> }
@@ -244,6 +262,8 @@ export type RuntimeRequest =
   | { type: 'ANIMA_LIST_SNAPSHOTS'; limit?: number; path?: string }
   | { type: 'ANIMA_GET_SNAPSHOT_DIFF'; id: string; mode?: 'change' | 'current' }
   | { type: 'ANIMA_RESTORE_SNAPSHOT'; id: string }
+  | { type: 'ANIMA_RESTORE_TURN'; turnId: string }
+  | { type: 'ANIMA_SET_TURN_SUMMARY'; turnId: string; summary: string }
   | { type: 'ANIMA_CLEAR_SNAPSHOTS' };
 
 export type RuntimeBroadcast =

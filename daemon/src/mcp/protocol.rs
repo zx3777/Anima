@@ -188,7 +188,28 @@ impl McpDispatcher {
                     );
                 }
 
-                match dispatch_tool_call(&self.ctx, tool_name, arguments).await {
+                let turn = params_val.get("_meta").and_then(|meta| {
+                    let tid = meta.get("turn_id").and_then(|v| v.as_str())?.trim();
+                    if !crate::snapshots::is_valid_turn_id(tid) {
+                        return None;
+                    }
+                    let round = meta
+                        .get("turn_round")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&n| n > 0);
+                    Some(crate::snapshots::SnapshotTurn {
+                        turn_id: tid.to_string(),
+                        turn_round: round,
+                    })
+                });
+                let call_ctx = if turn.is_some() {
+                    self.ctx.with_turn(turn)
+                } else {
+                    self.ctx.clone()
+                };
+
+                match dispatch_tool_call(&call_ctx, tool_name, arguments).await {
                     Ok(output) => JsonRpcResponse::ok(
                         id,
                         json!({

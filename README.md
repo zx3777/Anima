@@ -236,6 +236,14 @@ Auto-send only fires when the composer was **effectively empty** before the resu
 - **Settings → Language** switches the extension between English, 繁體中文, 简体中文, and Español. The default follows your browser, mapping `zh-HK` and `zh-MO` to traditional characters alongside `zh-TW`.
 - **Settings → Versions** lists the **Bridge** and **Daemon** versions with a line telling you whether they agree; the sidebar header and the toolbar popup show the same pair at a glance. A mismatch is called out explicitly — the usual cause being a `pnpm build` that has not been picked up with a **↻ reload** in `chrome://extensions/`, or a daemon that still needs `anima restart`.
 
+### Custom Rules / System Prompt
+
+**Settings → Custom Rules / System Prompt (optional)** lets you attach your own safety rules, coding conventions, or workflow instructions without editing the daemon. Leave it empty to disable — no `<anima_custom_rules>` or `<anima_reminder>` tags are injected.
+
+- **Initial injection:** When you click **Insert Tools**, non-empty rules are appended at the end of the tool catalogue inside `<anima_custom_rules>...</anima_custom_rules>`, and the reminder round counter resets to `0`.
+- **Manual re-injection:** Once rules are filled in, an **Insert Rules** button appears in the sidebar footer so you can insert just the `<anima_custom_rules>` block into the composer anytime (also resetting the round counter).
+- **Periodic reminders:** **Auto-remind every N tool rounds** accepts `0`–`100` (default `0`). `0` sends the rules only on the initial **Insert Tools**. When `N > 0`, every `N` normal tool-result rounds (excluding `parse-error` self-healing replies), Anima appends an `<anima_reminder>...</anima_reminder>` block to the `<anima_result>` payload with a note telling the model to follow the rules silently without acknowledging separately. Switching conversations resets the round counter.
+
 ### Resilient Tool-Call Protocol
 
 Web AI chat UIs routinely rewrite raw Markdown in replies (stripping `\"` escapes, turning `__name__` into bold `name`, inserting `&nbsp;` / zero-width chars, or streaming partial JSON). Anima handles this across the full pipeline:

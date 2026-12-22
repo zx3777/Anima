@@ -35,6 +35,29 @@ pub struct SnapshotRecord {
     pub restored_from: Option<String>,
     #[serde(default)]
     pub stored_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotTurn {
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_round: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotTurnRestoreResult {
+    pub turn_id: String,
+    pub restored_count: usize,
+    pub skipped_count: usize,
+    pub restored: Vec<SnapshotRestoreResult>,
+    pub errors: Vec<String>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +114,10 @@ pub fn is_valid_snapshot_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn is_valid_turn_id(id: &str) -> bool {
+    is_valid_snapshot_id(id)
 }
 
 pub fn count_line_changes(before: &str, after: &str) -> (usize, usize) {
@@ -249,6 +276,20 @@ impl SnapshotStore {
         after: &[u8],
         restored_from: Option<String>,
     ) -> Option<SnapshotRecord> {
+        self.record_text_change_with_turn(cfg, tool, path, before, after, restored_from, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_text_change_with_turn(
+        &self,
+        cfg: &SnapshotsConfig,
+        tool: &str,
+        path: &Path,
+        before: Option<&[u8]>,
+        after: &[u8],
+        restored_from: Option<String>,
+        turn: Option<&SnapshotTurn>,
+    ) -> Option<SnapshotRecord> {
         if !cfg.enabled {
             return None;
         }
@@ -332,6 +373,9 @@ impl SnapshotStore {
             skipped_reason: final_skip,
             restored_from,
             stored_bytes,
+            turn_id: turn.map(|t| t.turn_id.clone()),
+            turn_round: turn.and_then(|t| t.turn_round),
+            turn_summary: None,
         };
 
         if let Err(err) = guard.insert_record(record.clone(), cfg) {
@@ -346,6 +390,16 @@ impl SnapshotStore {
         cfg: &SnapshotsConfig,
         path: &Path,
         before: &[u8],
+    ) -> Option<SnapshotRecord> {
+        self.record_delete_file_with_turn(cfg, path, before, None)
+    }
+
+    pub fn record_delete_file_with_turn(
+        &self,
+        cfg: &SnapshotsConfig,
+        path: &Path,
+        before: &[u8],
+        turn: Option<&SnapshotTurn>,
     ) -> Option<SnapshotRecord> {
         if !cfg.enabled {
             return None;
@@ -407,6 +461,9 @@ impl SnapshotStore {
             skipped_reason: final_skip,
             restored_from: None,
             stored_bytes,
+            turn_id: turn.map(|t| t.turn_id.clone()),
+            turn_round: turn.and_then(|t| t.turn_round),
+            turn_summary: None,
         };
 
         if let Err(err) = guard.insert_record(record.clone(), cfg) {
@@ -423,6 +480,18 @@ impl SnapshotStore {
         to_path: &Path,
         source_bytes: &[u8],
         dest_before: Option<&[u8]>,
+    ) -> Option<SnapshotRecord> {
+        self.record_move_file_with_turn(cfg, from_path, to_path, source_bytes, dest_before, None)
+    }
+
+    pub fn record_move_file_with_turn(
+        &self,
+        cfg: &SnapshotsConfig,
+        from_path: &Path,
+        to_path: &Path,
+        source_bytes: &[u8],
+        dest_before: Option<&[u8]>,
+        turn: Option<&SnapshotTurn>,
     ) -> Option<SnapshotRecord> {
         if !cfg.enabled {
             return None;
@@ -482,6 +551,9 @@ impl SnapshotStore {
             skipped_reason: final_skip,
             restored_from: None,
             stored_bytes,
+            turn_id: turn.map(|t| t.turn_id.clone()),
+            turn_round: turn.and_then(|t| t.turn_round),
+            turn_summary: None,
         };
 
         if let Err(err) = guard.insert_record(record.clone(), cfg) {
@@ -509,9 +581,13 @@ impl SnapshotStore {
                 }
                 None => true,
             })
-            .take(limit.clamp(1, 500))
+            .take(limit.clamp(1, 5000))
             .cloned()
             .collect()
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.inner.lock().unwrap().records.len()
     }
 
     pub fn diff<F>(
@@ -845,6 +921,106 @@ impl SnapshotStore {
         }
     }
 
+    pub fn set_turn_summary(&self, turn_id: &str, summary: &str) -> Result<usize> {
+        if !is_valid_turn_id(turn_id) {
+            bail!("invalid turn id: {turn_id}");
+        }
+        let clean: String = summary.trim().chars().take(240).collect();
+        if clean.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let mut updated = 0usize;
+        for rec in &mut guard.records {
+            if rec.turn_id.as_deref() == Some(turn_id) {
+                rec.turn_summary = Some(clean.clone());
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            guard.persist_index()?;
+        }
+        Ok(updated)
+    }
+
+    pub fn restore_turn<F>(
+        &self,
+        turn_id: &str,
+        cfg: &SnapshotsConfig,
+        resolve_path: F,
+    ) -> Result<SnapshotTurnRestoreResult>
+    where
+        F: Fn(&str) -> Result<PathBuf>,
+    {
+        if !is_valid_turn_id(turn_id) {
+            bail!("invalid turn id: {turn_id}");
+        }
+
+        let matching: Vec<SnapshotRecord> = {
+            let guard = self.inner.lock().unwrap();
+            guard
+                .records
+                .iter()
+                .filter(|r| r.turn_id.as_deref() == Some(turn_id))
+                .cloned()
+                .collect()
+        };
+
+        if matching.is_empty() {
+            bail!("no snapshots found for turn: {turn_id}");
+        }
+
+        let skipped_count = matching.iter().filter(|r| !r.restorable).count();
+        let restorable: Vec<SnapshotRecord> =
+            matching.into_iter().filter(|r| r.restorable).collect();
+
+        if restorable.is_empty() {
+            bail!("turn {turn_id} has no restorable snapshots");
+        }
+
+        let has_move = restorable.iter().any(|r| r.tool == "move_file");
+        let target_ids: Vec<String> = if has_move {
+            restorable.into_iter().map(|r| r.id).collect()
+        } else {
+            let mut seen = std::collections::HashSet::new();
+            let mut ids = Vec::new();
+            for rec in restorable.into_iter().rev() {
+                if seen.insert(rec.path.clone()) {
+                    ids.push(rec.id);
+                }
+            }
+            ids
+        };
+
+        let mut restored = Vec::new();
+        let mut errors = Vec::new();
+        for id in target_ids {
+            match self.restore(&id, cfg, &resolve_path) {
+                Ok(res) => restored.push(res),
+                Err(err) => errors.push(format!("{id}: {err}")),
+            }
+        }
+
+        let restored_count = restored.len();
+        let message = if errors.is_empty() {
+            format!("Restored {restored_count} file(s) from turn {turn_id}")
+        } else {
+            format!(
+                "Restored {restored_count} file(s) from turn {turn_id} ({} failed)",
+                errors.len()
+            )
+        };
+
+        Ok(SnapshotTurnRestoreResult {
+            turn_id: turn_id.to_string(),
+            restored_count,
+            skipped_count,
+            restored,
+            errors,
+            message,
+        })
+    }
+
     pub fn clear(&self) -> Result<usize> {
         let mut guard = self.inner.lock().unwrap();
         let count = guard.records.len();
@@ -1045,5 +1221,77 @@ mod tests {
             .unwrap();
         let denied = store.restore(&rec.id, &cfg, |_| bail!("outside allowed_roots"));
         assert!(denied.is_err());
+    }
+
+    #[test]
+    fn restore_turn_reverts_multiple_edits_to_pre_turn_state() {
+        let dir = tempdir().unwrap();
+        let store = SnapshotStore::new(dir.path().join("snaps"));
+        let cfg = SnapshotsConfig::default();
+        let turn = SnapshotTurn {
+            turn_id: "t_round_1".to_string(),
+            turn_round: Some(1),
+        };
+
+        let f1 = dir.path().join("a.txt");
+        let f2 = dir.path().join("b.txt");
+        fs::write(&f1, b"v2").unwrap();
+        fs::write(&f2, b"created").unwrap();
+
+        store
+            .record_text_change_with_turn(
+                &cfg,
+                "edit_file",
+                &f1,
+                Some(b"v0"),
+                b"v1",
+                None,
+                Some(&turn),
+            )
+            .unwrap();
+        store
+            .record_text_change_with_turn(
+                &cfg,
+                "edit_file",
+                &f1,
+                Some(b"v1"),
+                b"v2",
+                None,
+                Some(&turn),
+            )
+            .unwrap();
+        store
+            .record_text_change_with_turn(
+                &cfg,
+                "write_file",
+                &f2,
+                None,
+                b"created",
+                None,
+                Some(&turn),
+            )
+            .unwrap();
+
+        let res = store
+            .restore_turn("t_round_1", &cfg, |p| Ok(PathBuf::from(p)))
+            .unwrap();
+        assert_eq!(res.restored_count, 2);
+        assert!(res.errors.is_empty());
+        assert_eq!(fs::read(&f1).unwrap(), b"v0");
+        assert!(!f2.exists());
+
+        let updated = store
+            .set_turn_summary("t_round_1", "已重构登录模块并补齐单元测试")
+            .unwrap();
+        assert_eq!(updated, 3);
+        let listed = store.list(10, None);
+        let tagged = listed
+            .iter()
+            .find(|r| r.turn_id.as_deref() == Some("t_round_1"))
+            .unwrap();
+        assert_eq!(
+            tagged.turn_summary.as_deref(),
+            Some("已重构登录模块并补齐单元测试")
+        );
     }
 }

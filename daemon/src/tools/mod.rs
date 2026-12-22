@@ -15,7 +15,7 @@ use crate::config::AnimaConfig;
 use crate::grants::GrantManager;
 use crate::registry::{ToolDefinition, ToolLookup, ToolRegistry};
 use crate::sandbox::{CommandGuard, PathSandbox};
-use crate::snapshots::SnapshotStore;
+use crate::snapshots::{SnapshotStore, SnapshotTurn};
 use crate::upstream::UpstreamManager;
 
 #[derive(Debug, Clone)]
@@ -52,6 +52,7 @@ pub struct ToolContext {
     pub grants: GrantManager,
     pub audit: AuditLogger,
     pub snapshots: SnapshotStore,
+    pub current_turn: Option<SnapshotTurn>,
 }
 
 impl ToolContext {
@@ -87,6 +88,12 @@ impl ToolContext {
 
     pub fn config_snapshot(&self) -> AnimaConfig {
         self.config.read().unwrap().clone()
+    }
+
+    pub fn with_turn(&self, turn: Option<SnapshotTurn>) -> Self {
+        let mut cloned = self.clone();
+        cloned.current_turn = turn;
+        cloned
     }
 }
 

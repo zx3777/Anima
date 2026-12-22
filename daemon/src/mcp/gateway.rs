@@ -167,6 +167,14 @@ pub fn build_router(state: GatewayState) -> Router {
             "/api/snapshots/{id}/restore",
             post(api_snapshot_restore_handler),
         )
+        .route(
+            "/api/snapshots/turn/{turn_id}/restore",
+            post(api_snapshot_turn_restore_handler),
+        )
+        .route(
+            "/api/snapshots/turn/{turn_id}/summary",
+            post(api_snapshot_turn_summary_handler),
+        )
         .route("/ws", get(ws_handler))
         .route("/sse", get(sse_handler))
         .route("/message", get(ws_handler).post(message_post_handler))
@@ -318,9 +326,18 @@ async fn api_snapshots_list_handler(
     if let Err((code, msg)) = check_security(&state, &headers, query.token.as_deref()) {
         return (code, msg).into_response();
     }
-    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let max_entries = state.ctx.config_snapshot().snapshots.max_entries.max(1);
+    let ceiling = max_entries.clamp(200, 5000);
+    let limit = query.limit.unwrap_or(max_entries).clamp(1, ceiling);
     let snapshots = state.ctx.snapshots.list(limit, query.path.as_deref());
-    Json(json!({ "ok": true, "snapshots": snapshots })).into_response()
+    let total = state.ctx.snapshots.total_count();
+    Json(json!({
+        "ok": true,
+        "snapshots": snapshots,
+        "total": total,
+        "max_entries": max_entries
+    }))
+    .into_response()
 }
 
 async fn api_snapshot_diff_handler(
@@ -381,6 +398,64 @@ async fn api_snapshot_restore_handler(
             "message": result.message
         }))
         .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_snapshot_turn_restore_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Query(query): Query<AuthQuery>,
+    AxumPath(turn_id): AxumPath<String>,
+) -> Response {
+    if let Err((code, msg)) = check_security(&state, &headers, query.token.as_deref()) {
+        return (code, msg).into_response();
+    }
+    let cfg = state.ctx.config_snapshot().snapshots;
+    match state
+        .ctx
+        .snapshots
+        .restore_turn(&turn_id, &cfg, |p| state.ctx.resolve_for_write(p))
+    {
+        Ok(result) => Json(json!({
+            "ok": true,
+            "turn_id": result.turn_id,
+            "restored_count": result.restored_count,
+            "skipped_count": result.skipped_count,
+            "restored": result.restored,
+            "errors": result.errors,
+            "message": result.message
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TurnSummaryBody {
+    summary: String,
+}
+
+async fn api_snapshot_turn_summary_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Query(query): Query<AuthQuery>,
+    AxumPath(turn_id): AxumPath<String>,
+    Json(body): Json<TurnSummaryBody>,
+) -> Response {
+    if let Err((code, msg)) = check_security(&state, &headers, query.token.as_deref()) {
+        return (code, msg).into_response();
+    }
+    match state.ctx.snapshots.set_turn_summary(&turn_id, &body.summary) {
+        Ok(updated) => Json(json!({ "ok": true, "updated": updated })).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": err.to_string() })),

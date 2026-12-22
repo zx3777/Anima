@@ -674,10 +674,112 @@ export const ANIMA_SHADOW_CSS = `
   line-height: 1.45;
 }
 
+.anima-diff-pre.wrap {
+  overflow-x: hidden;
+}
+
 .anima-diff-line {
+  display: flex;
+  align-items: stretch;
+  padding: 0;
+}
+
+.anima-diff-line.msg {
   display: block;
   padding: 0 8px;
+  white-space: pre-wrap;
+}
+
+.anima-diff-pre.nowrap .anima-diff-line {
+  min-width: max-content;
+}
+
+.anima-diff-gutter {
+  display: inline-flex;
+  flex-shrink: 0;
+  user-select: none;
+  border-right: 1px solid var(--anima-border);
+  margin-right: 6px;
+}
+
+.anima-diff-ln {
+  width: 30px;
+  padding: 0 4px;
+  text-align: right;
+  color: var(--anima-text-muted);
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.anima-diff-code {
+  flex: 1;
+  min-width: 0;
+  padding-right: 8px;
   white-space: pre;
+}
+
+.anima-diff-pre.wrap .anima-diff-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.anima-turn-group {
+  border: 1px solid var(--anima-border);
+  border-radius: 10px;
+  background: var(--anima-card-bg);
+  margin-bottom: 8px;
+  overflow: hidden;
+}
+
+.anima-turn-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 10px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.anima-turn-head:hover {
+  background: var(--anima-subbox-bg);
+}
+
+.anima-turn-note {
+  font-size: 11px;
+  color: var(--anima-text-muted);
+  margin-top: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.anima-turn-note:hover {
+  color: var(--anima-text);
+}
+
+.anima-turn-note.expanded {
+  white-space: pre-wrap;
+  overflow: visible;
+  text-overflow: clip;
+  word-break: break-word;
+  line-height: 1.4;
+}
+
+.anima-turn-body {
+  border-top: 1px solid var(--anima-border);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--anima-subbox-bg);
+}
+
+.anima-turn-body .anima-card {
+  margin-bottom: 0;
 }
 
 .anima-diff-line.add {

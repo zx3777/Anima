@@ -367,13 +367,14 @@ pub async fn write_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         None
     } else {
         let snap_cfg = ctx.config_snapshot().snapshots;
-        ctx.snapshots.record_text_change(
+        ctx.snapshots.record_text_change_with_turn(
             &snap_cfg,
             "write_file",
             &resolved,
             before.as_deref(),
             params.content.as_bytes(),
             None,
+            ctx.current_turn.as_ref(),
         )
     };
 
@@ -812,13 +813,14 @@ pub async fn edit_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         let snap_cfg = ctx.config_snapshot().snapshots;
         snapshot_id = ctx
             .snapshots
-            .record_text_change(
+            .record_text_change_with_turn(
                 &snap_cfg,
                 "edit_file",
                 &resolved,
                 Some(original.as_bytes()),
                 updated.as_bytes(),
                 None,
+                ctx.current_turn.as_ref(),
             )
             .map(|r| r.id);
     }
@@ -1009,13 +1011,14 @@ pub async fn batch_edit(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
             if !params.dry_run {
                 atomic_write(&stage.path, stage.current.as_bytes())
                     .with_context(|| format!("failed to write {}", stage.path.display()))?;
-                if let Some(rec) = ctx.snapshots.record_text_change(
+                if let Some(rec) = ctx.snapshots.record_text_change_with_turn(
                     &snap_cfg,
                     "batch_edit",
                     &stage.path,
                     Some(stage.original.as_bytes()),
                     stage.current.as_bytes(),
                     None,
+                    ctx.current_turn.as_ref(),
                 ) {
                     snap_suffix = format!(" [snapshot: {}]", rec.id);
                 }
@@ -1260,7 +1263,14 @@ pub async fn move_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
     let snap_suffix = if let Some(sb) = src_bytes.as_deref() {
         let snap_cfg = ctx.config_snapshot().snapshots;
         ctx.snapshots
-            .record_move_file(&snap_cfg, &src, &dst, sb, dst_before.as_deref())
+            .record_move_file_with_turn(
+                &snap_cfg,
+                &src,
+                &dst,
+                sb,
+                dst_before.as_deref(),
+                ctx.current_turn.as_ref(),
+            )
             .map(|r| format!(" [snapshot: {}]", r.id))
             .unwrap_or_default()
     } else {
@@ -1321,7 +1331,12 @@ pub async fn delete_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         let snap_suffix = if let Some(b) = before_bytes.as_deref() {
             let snap_cfg = ctx.config_snapshot().snapshots;
             ctx.snapshots
-                .record_delete_file(&snap_cfg, &resolved, b)
+                .record_delete_file_with_turn(
+                    &snap_cfg,
+                    &resolved,
+                    b,
+                    ctx.current_turn.as_ref(),
+                )
                 .map(|r| format!(" [snapshot: {}]", r.id))
                 .unwrap_or_default()
         } else {
@@ -1339,7 +1354,12 @@ pub async fn delete_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
     let snap_suffix = if let Some(b) = before_bytes.as_deref() {
         let snap_cfg = ctx.config_snapshot().snapshots;
         ctx.snapshots
-            .record_delete_file(&snap_cfg, &resolved, b)
+            .record_delete_file_with_turn(
+                &snap_cfg,
+                &resolved,
+                b,
+                ctx.current_turn.as_ref(),
+            )
             .map(|r| format!(" [snapshot: {}]", r.id))
             .unwrap_or_default()
     } else {

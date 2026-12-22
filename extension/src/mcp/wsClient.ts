@@ -15,7 +15,12 @@ export interface McpCallResult {
 export interface McpTransportClient {
   connect(): Promise<void>;
   listTools(): Promise<McpToolDef[]>;
-  callTool(name: string, args: Record<string, unknown>, timeoutMs?: number): Promise<McpCallResult>;
+  callTool(
+    name: string,
+    args: Record<string, unknown>,
+    timeoutMs?: number,
+    meta?: Record<string, unknown>,
+  ): Promise<McpCallResult>;
   ping(timeoutMs?: number): Promise<void>;
   close(): void;
   isOpen(): boolean;
@@ -150,8 +155,13 @@ export class AnimaWsClient implements McpTransportClient {
     name: string,
     args: Record<string, unknown>,
     timeoutMs = 120000,
+    meta?: Record<string, unknown>,
   ): Promise<McpCallResult> {
-    const res = (await this.request('tools/call', { name, arguments: args }, timeoutMs)) as McpCallResult;
+    const params: Record<string, unknown> = { name, arguments: args };
+    if (meta && Object.keys(meta).length > 0) {
+      params._meta = meta;
+    }
+    const res = (await this.request('tools/call', params, timeoutMs)) as McpCallResult;
     return res ?? { content: [], isError: false };
   }
 

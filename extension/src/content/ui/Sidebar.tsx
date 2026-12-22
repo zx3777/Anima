@@ -7,6 +7,8 @@ import {
   prepareResultDelivery,
   shouldAutoSendAfterInsert,
 } from '../../shared/batchExecutor.ts';
+import { parseUnifiedDiff } from '../../shared/diffParser.ts';
+import { extractTurnSummary, formatSummaryPreview, groupSnapshotsByTurn } from '../../shared/snapshotGroups.ts';
 import {
   advanceCountdown,
   approvalPolicyFromSettings,
@@ -45,6 +47,7 @@ import {
   type SnapshotDiffResponse,
   type SnapshotRecord,
   type SnapshotRestoreResponse,
+  type SnapshotTurnRestoreResponse,
   type ThemePreference,
 } from '../../shared/types.ts';
 import {
@@ -161,20 +164,15 @@ function formatRelativeTime(tsMs: number): string {
 }
 
 function renderUnifiedDiffLines(diffText: string) {
-  return diffText.split('\n').map((line, idx) => {
-    let cls = 'anima-diff-line';
-    if (line.startsWith('+++') || line.startsWith('---')) {
-      cls += ' meta';
-    } else if (line.startsWith('@@')) {
-      cls += ' hunk';
-    } else if (line.startsWith('+')) {
-      cls += ' add';
-    } else if (line.startsWith('-')) {
-      cls += ' del';
-    }
+  return parseUnifiedDiff(diffText).map((line, idx) => {
+    const cls = line.kind === 'context' ? 'anima-diff-line' : `anima-diff-line ${line.kind}`;
     return (
       <span key={idx} className={cls}>
-        {line || ' '}
+        <span className="anima-diff-gutter" aria-hidden="true">
+          <span className="anima-diff-ln">{line.oldLine ?? ''}</span>
+          <span className="anima-diff-ln">{line.newLine ?? ''}</span>
+        </span>
+        <span className="anima-diff-code">{line.text || ' '}</span>
       </span>
     );
   });
@@ -212,10 +210,22 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
   const [snapLoading, setSnapLoading] = useState(false);
   const [expandedSnapId, setExpandedSnapId] = useState<string | null>(null);
   const [snapDiffMode, setSnapDiffMode] = useState<'change' | 'current'>('change');
+  const [snapDiffWrap, setSnapDiffWrap] = useState(true);
+  const [snapVisibleGroups, setSnapVisibleGroups] = useState(20);
+  const [toggledTurnKeys, setToggledTurnKeys] = useState<Record<string, boolean>>({});
+  const [expandedNoteKeys, setExpandedNoteKeys] = useState<Record<string, boolean>>({});
   const [snapDiffCache, setSnapDiffCache] = useState<Record<string, SnapshotDiffResponse>>({});
   const [snapDiffLoading, setSnapDiffLoading] = useState(false);
   const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
   const [restoringSnapId, setRestoringSnapId] = useState<string | null>(null);
+  const [confirmRestoreTurnId, setConfirmRestoreTurnId] = useState<string | null>(null);
+  const [restoringTurnId, setRestoringTurnId] = useState<string | null>(null);
+  const turnRoundRef = useRef(0);
+  const activeTurnRef = useRef<{ turn_id: string; turn_round: number } | null>(null);
+  const runningBatchRef = useRef(0);
+  const turnAnchorMapRef = useRef<Map<string, WeakRef<Element>>>(new Map());
+  const pendingEndTurnRef = useRef<{ text: string; since: number } | null>(null);
+  const endTurnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [busyGrantId, setBusyGrantId] = useState<string | null>(null);
   const [countdown, setCountdown] = useState<CountdownView | null>(null);
@@ -502,20 +512,48 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
         ...prev.filter(r => !uidSet.has(r.uid)),
       ]);
 
-      const { outcomes, combinedMessage } = await executeBatchCalls(
-        calls.map(q => q.call),
-        async call => {
-          const res = await sendRuntime({
-            type: 'ANIMA_CALL_TOOL',
-            name: call.name,
-            arguments: call.arguments,
-          });
-          return {
-            text: res?.ok ? String(res.text ?? '') : String(res?.error ?? 'Execution failed'),
-            isError: !res?.ok || Boolean(res?.isError),
-          };
-        },
-      );
+      pendingEndTurnRef.current = null;
+      if (endTurnTimerRef.current) {
+        clearTimeout(endTurnTimerRef.current);
+        endTurnTimerRef.current = null;
+      }
+      if (!activeTurnRef.current) {
+        const nextRound = ++turnRoundRef.current;
+        activeTurnRef.current = {
+          turn_id: `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+          turn_round: nextRound,
+        };
+      }
+      const batchTurn = activeTurnRef.current;
+      const currentReplyEl = adapter.getLatestAssistantMessage?.()?.source;
+      if (currentReplyEl) {
+        turnAnchorMapRef.current.set(batchTurn.turn_id, new WeakRef(currentReplyEl));
+      }
+
+      runningBatchRef.current += 1;
+      let outcomes: Awaited<ReturnType<typeof executeBatchCalls>>['outcomes'];
+      let combinedMessage: string;
+      try {
+        const execRes = await executeBatchCalls(
+          calls.map(q => q.call),
+          async call => {
+            const res = await sendRuntime({
+              type: 'ANIMA_CALL_TOOL',
+              name: call.name,
+              arguments: call.arguments,
+              turn: batchTurn,
+            });
+            return {
+              text: res?.ok ? String(res.text ?? '') : String(res?.error ?? 'Execution failed'),
+              isError: !res?.ok || Boolean(res?.isError),
+            };
+          },
+        );
+        outcomes = execRes.outcomes;
+        combinedMessage = execRes.combinedMessage;
+      } finally {
+        runningBatchRef.current = Math.max(0, runningBatchRef.current - 1);
+      }
 
       if (!isActive() || !adapter.isSameConversation(convKeyAtStart, getConversationKey())) {
         return;
@@ -792,6 +830,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
           setAutoRounds(autoRoundsRef.current);
           updatePendingCalls(() => []);
           setRecords([]);
+          turnRoundRef.current = 0;
+          activeTurnRef.current = null;
+          turnAnchorMapRef.current.clear();
+          pendingEndTurnRef.current = null;
+          if (endTurnTimerRef.current) {
+            clearTimeout(endTurnTimerRef.current);
+            endTurnTimerRef.current = null;
+          }
           seedExistingHistoryCalls();
           return;
         }
@@ -820,6 +866,63 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
 
       if (pendingValid.length === 0 && pendingErrors.length === 0) {
         pendingStableScanRef.current = null;
+        if (
+          activeTurnRef.current &&
+          pendingCallsRef.current.length === 0 &&
+          runningBatchRef.current === 0
+        ) {
+          const latestReply = adapter.getLatestAssistantMessage?.();
+          const latestText = latestReply?.text ?? blocks[blocks.length - 1]?.text ?? '';
+          if (latestText.trim().length > 0 && parseAnimaCalls(latestText).length === 0) {
+            const now = Date.now();
+            const prevEnd = pendingEndTurnRef.current;
+            if (!prevEnd || prevEnd.text !== latestText) {
+              pendingEndTurnRef.current = { text: latestText, since: now };
+              if (endTurnTimerRef.current) clearTimeout(endTurnTimerRef.current);
+              endTurnTimerRef.current = setTimeout(() => {
+                endTurnTimerRef.current = null;
+                scanDomCallsRef.current(false);
+              }, 500);
+              return;
+            }
+            if (now - prevEnd.since < 480) {
+              if (!endTurnTimerRef.current) {
+                endTurnTimerRef.current = setTimeout(() => {
+                  endTurnTimerRef.current = null;
+                  scanDomCallsRef.current(false);
+                }, 490 - (now - prevEnd.since));
+              }
+              return;
+            }
+            pendingEndTurnRef.current = null;
+            if (endTurnTimerRef.current) {
+              clearTimeout(endTurnTimerRef.current);
+              endTurnTimerRef.current = null;
+            }
+            const finishedTurn = activeTurnRef.current;
+            activeTurnRef.current = null;
+            if (latestReply?.source) {
+              turnAnchorMapRef.current.set(finishedTurn.turn_id, new WeakRef(latestReply.source));
+            }
+            const summary = extractTurnSummary(latestText, 200);
+            if (summary) {
+              setFileSnapshots(prev =>
+                prev.map(item =>
+                  item.turn_id === finishedTurn.turn_id
+                    ? { ...item, turn_summary: summary }
+                    : item,
+                ),
+              );
+              void sendRuntime({
+                type: 'ANIMA_SET_TURN_SUMMARY',
+                turnId: finishedTurn.turn_id,
+                summary,
+              });
+            }
+          } else {
+            pendingEndTurnRef.current = null;
+          }
+        }
         return;
       }
 
@@ -1141,10 +1244,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
     try {
       const res = await sendRuntime({
         type: 'ANIMA_LIST_SNAPSHOTS',
-        limit: 100,
       });
       if (res?.ok && Array.isArray(res.snapshots)) {
         setFileSnapshots(res.snapshots);
+        setSnapVisibleGroups(20);
         // Drop cached 'current' diffs so restore previews always reflect latest disk state.
         setSnapDiffCache(prev => {
           const next: Record<string, SnapshotDiffResponse> = {};
@@ -1170,6 +1273,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
         item.id.toLowerCase().includes(q),
     );
   }, [fileSnapshots, snapFilter]);
+
+  const turnGroups = useMemo(
+    () => groupSnapshotsByTurn(filteredSnapshots),
+    [filteredSnapshots],
+  );
 
   const handleLoadSnapshotDiff = useCallback(
     async (id: string, mode: 'change' | 'current') => {
@@ -1232,6 +1340,53 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
     }
   };
 
+  const handleLocateTurn = (turnId: string) => {
+    const el = turnAnchorMapRef.current.get(turnId)?.deref();
+    if (!el || !el.isConnected) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (el instanceof HTMLElement) {
+      const prevOutline = el.style.outline;
+      const prevOffset = el.style.outlineOffset;
+      const prevRadius = el.style.borderRadius;
+      el.style.outline = '2px solid #2563eb';
+      el.style.outlineOffset = '4px';
+      el.style.borderRadius = '8px';
+      setTimeout(() => {
+        if (el.isConnected) {
+          el.style.outline = prevOutline;
+          el.style.outlineOffset = prevOffset;
+          el.style.borderRadius = prevRadius;
+        }
+      }, 1600);
+    }
+  };
+
+  const handleRestoreTurn = async (turnId: string) => {
+    setRestoringTurnId(turnId);
+    try {
+      const res = (await sendRuntime({
+        type: 'ANIMA_RESTORE_TURN',
+        turnId,
+      })) as SnapshotTurnRestoreResponse;
+      if (res?.ok) {
+        setConfirmRestoreTurnId(null);
+        setSnapDiffCache({});
+        const count = res.restored_count ?? 0;
+        const failed = res.errors?.length ?? 0;
+        showToast(
+          failed > 0
+            ? t('toastTurnRestoredPartial', { count, failed })
+            : t('toastTurnRestored', { count }),
+        );
+        await handleLoadSnapshots();
+      } else {
+        showToast(t('toastSnapshotRestoreFailed', { error: res?.error ?? 'unknown error' }));
+      }
+    } finally {
+      if (isActive()) setRestoringTurnId(null);
+    }
+  };
+
   const handleClearSnapshots = async () => {
     const res = await sendRuntime({ type: 'ANIMA_CLEAR_SNAPSHOTS' });
     if (res?.ok) {
@@ -1239,6 +1394,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
       setExpandedSnapId(null);
       setSnapDiffCache({});
       setConfirmRestoreId(null);
+      setConfirmRestoreTurnId(null);
+      setToggledTurnKeys({});
+      setExpandedNoteKeys({});
       showToast(t('toastSnapshotsCleared'));
     }
   };
@@ -1772,7 +1930,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
                 className="anima-input"
                 placeholder={t('snapshotsFilterPlaceholder')}
                 value={snapFilter}
-                onChange={e => setSnapFilter(e.target.value)}
+                onChange={e => { setSnapFilter(e.target.value); setSnapVisibleGroups(20); setConfirmRestoreTurnId(null); }}
                 onKeyDown={e => {
                   if (e.key === 'Enter') void handleLoadSnapshots();
                 }}
@@ -1794,128 +1952,266 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
               )}
             </div>
 
-            {filteredSnapshots.length === 0 ? (
+            {turnGroups.length === 0 ? (
               <div className="anima-card anima-muted">
                 {t('snapshotsEmpty')}
               </div>
             ) : (
-              filteredSnapshots.map(item => {
-                const isExpanded = expandedSnapId === item.id;
-                const diffRes = snapDiffCache[`${item.id}:${snapDiffMode}`];
-                const isConfirming = confirmRestoreId === item.id;
-                const isRestoring = restoringSnapId === item.id;
-                return (
-                  <div key={item.id} className="anima-card">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span className="anima-badge builtin">{item.tool}</span>
-                        <span className="anima-muted" style={{ fontSize: 11 }}>
-                          {formatRelativeTime(item.timestamp_ms)}
-                        </span>
-                        {!item.existed && item.restorable && (
-                          <span className="anima-stat-add" style={{ fontSize: 11 }}>
-                            {t('snapshotCreated')} +{item.added_lines}
+              <>
+                {turnGroups.slice(0, snapVisibleGroups).map((group, groupIdx) => {
+                  const renderCard = (item: SnapshotRecord) => {
+                    const isExpanded = expandedSnapId === item.id;
+                    const diffRes = snapDiffCache[`${item.id}:${snapDiffMode}`];
+                    const isConfirming = confirmRestoreId === item.id;
+                    const isRestoring = restoringSnapId === item.id;
+                    return (
+                      <div key={item.id} className="anima-card">
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span className="anima-badge builtin">{item.tool}</span>
+                            <span className="anima-muted" style={{ fontSize: 11 }}>
+                              {formatRelativeTime(item.timestamp_ms)}
+                            </span>
+                            {!item.existed && item.restorable && (
+                              <span className="anima-stat-add" style={{ fontSize: 11 }}>
+                                {t('snapshotCreated')} +{item.added_lines}
+                              </span>
+                            )}
+                            {item.existed && item.restorable && item.tool !== 'move_file' && (
+                              <span style={{ fontSize: 11 }}>
+                                <span className="anima-stat-add">+{item.added_lines}</span>{' '}
+                                <span className="anima-stat-del">-{item.removed_lines}</span>
+                              </span>
+                            )}
+                          </div>
+                          <span className="anima-muted" style={{ fontSize: 10, fontFamily: 'monospace' }}>
+                            {item.id}
                           </span>
+                        </div>
+
+                        <div className="anima-snap-path">
+                          {item.from_path ? `${item.from_path} → ${item.path}` : item.path}
+                        </div>
+
+                        {!item.restorable && item.skipped_reason && (
+                          <div className="anima-muted" style={{ fontSize: 11, marginTop: 4 }}>
+                            {item.skipped_reason}
+                          </div>
                         )}
-                        {item.existed && item.restorable && item.tool !== 'move_file' && (
-                          <span style={{ fontSize: 11 }}>
-                            <span className="anima-stat-add">+{item.added_lines}</span>{' '}
-                            <span className="anima-stat-del">-{item.removed_lines}</span>
-                          </span>
-                        )}
-                      </div>
-                      <span className="anima-muted" style={{ fontSize: 10, fontFamily: 'monospace' }}>
-                        {item.id}
-                      </span>
-                    </div>
 
-                    <div className="anima-snap-path">
-                      {item.from_path ? `${item.from_path} → ${item.path}` : item.path}
-                    </div>
-
-                    {!item.restorable && item.skipped_reason && (
-                      <div className="anima-muted" style={{ fontSize: 11, marginTop: 4 }}>
-                        {item.skipped_reason}
-                      </div>
-                    )}
-
-                    <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
-                      <button
-                        className="anima-btn"
-                        disabled={!item.restorable}
-                        onClick={() => void handleToggleSnapshotDiff(item.id)}
-                      >
-                        {isExpanded ? t('snapshotHideDiff') : t('snapshotViewDiff')}
-                      </button>
-                      <button
-                        className="anima-btn danger"
-                        disabled={!item.restorable || isRestoring}
-                        onClick={() => setConfirmRestoreId(isConfirming ? null : item.id)}
-                      >
-                        {isRestoring ? t('snapshotRestoring') : t('snapshotRestore')}
-                      </button>
-                    </div>
-
-                    {isConfirming && (
-                      <div className="anima-snap-confirm">
-                        <span className="anima-warn-text">{t('snapshotConfirmRestore')}</span>
-                        <span style={{ display: 'flex', gap: 6 }}>
-                          <button
-                            className="anima-btn danger"
-                            disabled={isRestoring}
-                            onClick={() => void handleRestoreSnapshot(item.id)}
-                          >
-                            {t('snapshotConfirmYes')}
-                          </button>
+                        <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
                           <button
                             className="anima-btn"
-                            onClick={() => setConfirmRestoreId(null)}
+                            disabled={!item.restorable}
+                            onClick={() => void handleToggleSnapshotDiff(item.id)}
                           >
-                            {t('snapshotCancel')}
+                            {isExpanded ? t('snapshotHideDiff') : t('snapshotViewDiff')}
                           </button>
+                          <button
+                            className="anima-btn danger"
+                            disabled={!item.restorable || isRestoring}
+                            onClick={() => setConfirmRestoreId(isConfirming ? null : item.id)}
+                          >
+                            {isRestoring ? t('snapshotRestoring') : t('snapshotRestore')}
+                          </button>
+                        </div>
+
+                        {isConfirming && (
+                          <div className="anima-snap-confirm">
+                            <span className="anima-warn-text">{t('snapshotConfirmRestore')}</span>
+                            <span style={{ display: 'flex', gap: 6 }}>
+                              <button
+                                className="anima-btn danger"
+                                disabled={isRestoring}
+                                onClick={() => void handleRestoreSnapshot(item.id)}
+                              >
+                                {t('snapshotConfirmYes')}
+                              </button>
+                              <button
+                                className="anima-btn"
+                                onClick={() => setConfirmRestoreId(null)}
+                              >
+                                {t('snapshotCancel')}
+                              </button>
+                            </span>
+                          </div>
+                        )}
+
+                        {isExpanded && (
+                          <div className="anima-diff-box">
+                            <div className="anima-diff-bar">
+                              <span style={{ display: 'flex', gap: 4 }}>
+                                <button
+                                  className={`anima-btn ${snapDiffMode === 'change' ? 'primary' : ''}`}
+                                  style={{ padding: '2px 7px', fontSize: 11 }}
+                                  onClick={() => void handleSwitchDiffMode(item.id, 'change')}
+                                >
+                                  {t('snapshotDiffChange')}
+                                </button>
+                                <button
+                                  className={`anima-btn ${snapDiffMode === 'current' ? 'primary' : ''}`}
+                                  style={{ padding: '2px 7px', fontSize: 11 }}
+                                  onClick={() => void handleSwitchDiffMode(item.id, 'current')}
+                                >
+                                  {t('snapshotDiffCurrent')}
+                                </button>
+                                <button
+                                  className={`anima-btn ${snapDiffWrap ? 'primary' : ''}`}
+                                  style={{ padding: '2px 7px', fontSize: 11 }}
+                                  onClick={() => setSnapDiffWrap(v => !v)}
+                                >
+                                  {t('snapshotDiffWrap')}
+                                </button>
+                              </span>
+                              {diffRes?.note && <span>{diffRes.note}</span>}
+                            </div>
+                            <pre className={`anima-diff-pre ${snapDiffWrap ? 'wrap' : 'nowrap'}`}>
+                              {snapDiffLoading && !diffRes ? (
+                                <span className="anima-diff-line msg meta">...</span>
+                              ) : diffRes && !diffRes.ok ? (
+                                <span className="anima-diff-line msg del">{diffRes.error ?? t('snapshotUnavailable')}</span>
+                              ) : diffRes && diffRes.available === false ? (
+                                <span className="anima-diff-line msg meta">{diffRes.note ?? t('snapshotUnavailable')}</span>
+                              ) : diffRes && diffRes.diff ? (
+                                renderUnifiedDiffLines(diffRes.diff)
+                              ) : (
+                                <span className="anima-diff-line msg meta">{t('snapshotNoDiff')}</span>
+                              )}
+                            </pre>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  };
+
+                  if (!group.isTurnGroup || !group.turnId) {
+                    return renderCard(group.items[0]);
+                  }
+
+                  const turnId = group.turnId;
+                  const isTurnOpen = group.key in toggledTurnKeys ? toggledTurnKeys[group.key] : groupIdx === 0;
+                  const isNoteOpen = Boolean(expandedNoteKeys[group.key]);
+                  const canLocate = Boolean(turnAnchorMapRef.current.get(turnId)?.deref()?.isConnected);
+                  const isConfirmingTurn = confirmRestoreTurnId === turnId;
+                  const isRestoringTurn = restoringTurnId === turnId;
+                  const turnTitle =
+                    group.turnRound !== undefined
+                      ? t('snapshotTurnLabel', { round: group.turnRound })
+                      : t('snapshotTurnUnnumbered');
+
+                  return (
+                    <div key={group.key} className="anima-turn-group">
+                      <div
+                        className="anima-turn-head"
+                        onClick={() =>
+                          setToggledTurnKeys(prev => ({ ...prev, [group.key]: !isTurnOpen }))
+                        }
+                      >
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: 11, color: 'var(--anima-text-muted)' }}>
+                              {isTurnOpen ? '▾' : '▸'}
+                            </span>
+                            <span className="anima-badge builtin">{turnTitle}</span>
+                            <span className="anima-muted" style={{ fontSize: 11 }}>
+                              {t('snapshotTurnFiles', { count: group.fileCount })}
+                            </span>
+                            <span style={{ fontSize: 11 }}>
+                              <span className="anima-stat-add">+{group.totalAdded}</span>{' '}
+                              <span className="anima-stat-del">-{group.totalRemoved}</span>
+                            </span>
+                            <span className="anima-muted" style={{ fontSize: 11 }}>
+                              {formatRelativeTime(group.latestTimestampMs)}
+                            </span>
+                          </div>
+                          {group.turnSummary && (
+                            <div
+                              className={`anima-turn-note${isNoteOpen ? ' expanded' : ''}`}
+                              title={group.turnSummary}
+                              onClick={e => {
+                                e.stopPropagation();
+                                setExpandedNoteKeys(prev => ({ ...prev, [group.key]: !isNoteOpen }));
+                              }}
+                            >
+                              {isNoteOpen ? group.turnSummary : formatSummaryPreview(group.turnSummary, 20)}
+                            </div>
+                          )}
+                        </div>
+                        <span style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                          {canLocate && (
+                            <button
+                              className="anima-btn"
+                              style={{ padding: '2px 7px', fontSize: 11 }}
+                              onClick={e => {
+                                e.stopPropagation();
+                                handleLocateTurn(turnId);
+                              }}
+                            >
+                              {t('snapshotLocateTurn')}
+                            </button>
+                          )}
+                          {!snapFilter.trim() && (
+                            <button
+                              className="anima-btn danger"
+                              style={{ padding: '2px 7px', fontSize: 11 }}
+                              disabled={group.restorableCount === 0 || isRestoringTurn}
+                              onClick={e => {
+                                e.stopPropagation();
+                                setConfirmRestoreTurnId(isConfirmingTurn ? null : turnId);
+                              }}
+                            >
+                              {isRestoringTurn ? t('snapshotRestoring') : t('snapshotRestoreTurn')}
+                            </button>
+                          )}
                         </span>
                       </div>
-                    )}
 
-                    {isExpanded && (
-                      <div className="anima-diff-box">
-                        <div className="anima-diff-bar">
-                          <span style={{ display: 'flex', gap: 4 }}>
+                      {isConfirmingTurn && !snapFilter.trim() && (
+                        <div className="anima-snap-confirm" style={{ margin: '0 8px 8px' }}>
+                          <span className="anima-warn-text">
+                            {t('snapshotConfirmRestoreTurn', { count: group.fileCount })}
+                          </span>
+                          <span style={{ display: 'flex', gap: 6 }}>
                             <button
-                              className={`anima-btn ${snapDiffMode === 'change' ? 'primary' : ''}`}
-                              style={{ padding: '2px 7px', fontSize: 11 }}
-                              onClick={() => void handleSwitchDiffMode(item.id, 'change')}
+                              className="anima-btn danger"
+                              disabled={isRestoringTurn}
+                              onClick={() => void handleRestoreTurn(turnId)}
                             >
-                              {t('snapshotDiffChange')}
+                              {t('snapshotConfirmYes')}
                             </button>
                             <button
-                              className={`anima-btn ${snapDiffMode === 'current' ? 'primary' : ''}`}
-                              style={{ padding: '2px 7px', fontSize: 11 }}
-                              onClick={() => void handleSwitchDiffMode(item.id, 'current')}
+                              className="anima-btn"
+                              onClick={() => setConfirmRestoreTurnId(null)}
                             >
-                              {t('snapshotDiffCurrent')}
+                              {t('snapshotCancel')}
                             </button>
                           </span>
-                          {diffRes?.note && <span>{diffRes.note}</span>}
                         </div>
-                        <pre className="anima-diff-pre">
-                          {snapDiffLoading && !diffRes ? (
-                            <span className="anima-diff-line meta">...</span>
-                          ) : diffRes && !diffRes.ok ? (
-                            <span className="anima-diff-line del">{diffRes.error ?? t('snapshotUnavailable')}</span>
-                          ) : diffRes && diffRes.available === false ? (
-                            <span className="anima-diff-line meta">{diffRes.note ?? t('snapshotUnavailable')}</span>
-                          ) : diffRes && diffRes.diff ? (
-                            renderUnifiedDiffLines(diffRes.diff)
-                          ) : (
-                            <span className="anima-diff-line meta">{t('snapshotNoDiff')}</span>
-                          )}
-                        </pre>
-                      </div>
-                    )}
-                  </div>
-                );
-              })
+                      )}
+
+                      {isTurnOpen && (
+                        <div className="anima-turn-body">
+                          {group.items.map(renderCard)}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {turnGroups.length > snapVisibleGroups && (
+                  <button
+                    className="anima-btn"
+                    style={{ width: '100%', marginTop: 4 }}
+                    onClick={() => setSnapVisibleGroups(n => n + 20)}
+                  >
+                    {t('snapshotShowMore', {
+                      shown: Math.min(snapVisibleGroups, turnGroups.length),
+                      total: turnGroups.length,
+                      items: filteredSnapshots.length,
+                    })}
+                  </button>
+                )}
+              </>
             )}
           </>
         )}
