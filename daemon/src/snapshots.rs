@@ -258,8 +258,7 @@ impl SnapshotStore {
         let bytes_before = before.map(|b| b.len()).unwrap_or(0);
         let bytes_after = after.len();
 
-        let skip_reason =
-            if bytes_before > cfg.max_file_bytes || bytes_after > cfg.max_file_bytes {
+        let skip_reason = if bytes_before > cfg.max_file_bytes || bytes_after > cfg.max_file_bytes {
             Some(format!(
                 "file exceeds max_file_bytes ({} bytes)",
                 cfg.max_file_bytes

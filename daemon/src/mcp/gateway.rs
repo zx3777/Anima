@@ -163,7 +163,10 @@ pub fn build_router(state: GatewayState) -> Router {
         .route("/api/snapshots", get(api_snapshots_list_handler))
         .route("/api/snapshots/clear", post(api_snapshots_clear_handler))
         .route("/api/snapshots/{id}/diff", get(api_snapshot_diff_handler))
-        .route("/api/snapshots/{id}/restore", post(api_snapshot_restore_handler))
+        .route(
+            "/api/snapshots/{id}/restore",
+            post(api_snapshot_restore_handler),
+        )
         .route("/ws", get(ws_handler))
         .route("/sse", get(sse_handler))
         .route("/message", get(ws_handler).post(message_post_handler))

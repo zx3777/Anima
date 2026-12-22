@@ -120,7 +120,6 @@ impl Default for ForgeConfig {
     }
 }
 
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SnapshotsConfig {

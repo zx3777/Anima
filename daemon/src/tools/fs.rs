@@ -224,9 +224,7 @@ fn read_resolved_file(
         ));
     }
     if end < start {
-        return Err(format!(
-            "end_line ({end}) must be >= start_line ({start})"
-        ));
+        return Err(format!("end_line ({end}) must be >= start_line ({start})"));
     }
 
     let slice = lines[start - 1..end].join("\n");
@@ -1408,10 +1406,10 @@ mod tests {
 
     #[test]
     fn indent_tolerant_rejects_ambiguous_matches() {
-        let orig = "    a = 1\n        a = 1\n";
+        let orig = "    if ok:\n        a = 1\n    if ok:\n        a = 1\n";
         let spec = EditSpec {
-            old_text: Some("a = 1"),
-            new_text: "a = 2",
+            old_text: Some("  if ok:\n      a = 1"),
+            new_text: "  if ok:\n      a = 2",
             replace_all: false,
             start_line: None,
             end_line: None,
