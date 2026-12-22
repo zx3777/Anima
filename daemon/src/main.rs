@@ -97,7 +97,7 @@ Insert Tools. Run `anima <command> --help` for per-command detail.";
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -394,7 +394,21 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    match cli.command {
+    let command = match cli.command {
+        Some(cmd) => cmd,
+        None => {
+            let cwd = std::env::current_dir().context("failed to determine current directory")?;
+            ensure_safe_implicit_root(&cwd)?;
+            tracing::info!(
+                "No subcommand given; starting Anima with current directory as workspace: {}",
+                cwd.display()
+            );
+            run_start(None, None, &[cwd]).await?;
+            return Ok(());
+        }
+    };
+
+    match command {
         Commands::Init { home, roots, force } => {
             let home_dir = resolve_home(home.as_deref())?;
             let cfg = init_home(&home_dir, &roots, force)?;
@@ -865,5 +879,60 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+fn ensure_safe_implicit_root(cwd: &Path) -> Result<()> {
+    let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    if cwd.parent().is_none() || canon_cwd.parent().is_none() {
+        anyhow::bail!(
+            "Refusing to auto-start with filesystem root '{}' as workspace. \
+             cd into a project directory and run `anima`, or pass `anima start --root <DIR>`.",
+            cwd.display()
+        );
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        let canon_home = std::fs::canonicalize(&home).unwrap_or(home);
+        if canon_cwd == canon_home {
+            anyhow::bail!(
+                "Refusing to auto-start with user home directory '{}' as workspace. \
+                 cd into a specific project directory and run `anima`, or pass `anima start --root <DIR>`.",
+                cwd.display()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    if let Ok(sys_root) = std::env::var("SystemRoot") {
+        let sys_path = PathBuf::from(sys_root);
+        let canon_sys = std::fs::canonicalize(&sys_path).unwrap_or(sys_path);
+        let cwd_lower = canon_cwd.to_string_lossy().to_lowercase();
+        let sys_lower = canon_sys.to_string_lossy().to_lowercase();
+        if cwd_lower == sys_lower || cwd_lower.starts_with(&format!("{sys_lower}\\")) {
+            anyhow::bail!(
+                "Refusing to auto-start inside Windows system directory '{}'. \
+                 cd into a project directory and run `anima`, or pass `anima start --root <DIR>`.",
+                cwd.display()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn implicit_root_rejects_home_and_allows_project_subdir() {
+        if let Some(home) = dirs::home_dir() {
+            assert!(ensure_safe_implicit_root(&home).is_err());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("my-project");
+        std::fs::create_dir_all(&project).unwrap();
+        assert!(ensure_safe_implicit_root(&project).is_ok());
     }
 }
