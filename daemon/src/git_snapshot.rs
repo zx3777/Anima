@@ -446,11 +446,7 @@ pub fn parse_diff_tree_raw_z(raw: &[u8]) -> Vec<GitDiffEntry> {
 }
 
 impl GitSnapshotSession {
-    pub async fn prepare_before(
-        ctx: &ToolContext,
-        cwd: &Path,
-        command_line: &str,
-    ) -> Option<Self> {
+    pub async fn prepare_before(ctx: &ToolContext, cwd: &Path, command_line: &str) -> Option<Self> {
         let snap_cfg = ctx.config_snapshot().snapshots;
         if !snap_cfg.enabled || !snap_cfg.snapshot_exec_command {
             return None;
