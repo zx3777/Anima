@@ -135,6 +135,7 @@ pub struct SnapshotsConfig {
     pub exec_shadow_max_objects: usize,
     pub exec_snapshot_reuse_index: bool,
     pub exec_snapshot_cold_timeout_ms: u64,
+    pub exec_snapshot_respect_autocrlf: bool,
 }
 
 impl Default for SnapshotsConfig {
@@ -152,6 +153,7 @@ impl Default for SnapshotsConfig {
             exec_shadow_max_objects: 8_192,
             exec_snapshot_reuse_index: true,
             exec_snapshot_cold_timeout_ms: 15_000,
+            exec_snapshot_respect_autocrlf: true,
         }
     }
 }

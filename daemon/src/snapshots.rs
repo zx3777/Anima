@@ -198,6 +198,205 @@ fn remove_file_prefer_trash(path: &Path) -> Result<()> {
     Ok(())
 }
 
+const BLOB_LZ4_MAGIC: &[u8; 8] = b"\x89ANMLZ4\x01";
+const MAX_COMPRESSIBLE_BLOB_BYTES: usize = 64 * 1024 * 1024;
+
+fn lz4_emit_len(out: &mut Vec<u8>, mut val: usize) {
+    while val >= 255 {
+        out.push(255);
+        val -= 255;
+    }
+    out.push(val as u8);
+}
+
+fn lz4_compress_block(src: &[u8]) -> Vec<u8> {
+    let n = src.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n / 2 + 16);
+    let mut hash_table = [u32::MAX; 4096];
+    let mut anchor = 0usize;
+    let mut ip = 0usize;
+    let mflimit = n.saturating_sub(12);
+    let match_limit = n.saturating_sub(5);
+
+    while ip < mflimit {
+        let seq = u32::from_le_bytes([src[ip], src[ip + 1], src[ip + 2], src[ip + 3]]);
+        let h = (seq.wrapping_mul(2_654_435_761) >> 20) as usize;
+        let ref_u32 = hash_table[h];
+        hash_table[h] = ip as u32;
+
+        if ref_u32 != u32::MAX {
+            let mut ref_idx = ref_u32 as usize;
+            let offset = ip - ref_idx;
+            if offset > 0 && offset <= 65_535 && src[ref_idx..ref_idx + 4] == src[ip..ip + 4] {
+                let lit_len = ip - anchor;
+                ip += 4;
+                ref_idx += 4;
+                while ip < match_limit && src[ip] == src[ref_idx] {
+                    ip += 1;
+                    ref_idx += 1;
+                }
+                let match_len = (ip - (anchor + lit_len)) - 4;
+
+                let token_lit = lit_len.min(15) as u8;
+                let token_match = match_len.min(15) as u8;
+                out.push((token_lit << 4) | token_match);
+                if lit_len >= 15 {
+                    lz4_emit_len(&mut out, lit_len - 15);
+                }
+                out.extend_from_slice(&src[anchor..anchor + lit_len]);
+                out.push((offset & 0xFF) as u8);
+                out.push((offset >> 8) as u8);
+                if match_len >= 15 {
+                    lz4_emit_len(&mut out, match_len - 15);
+                }
+                anchor = ip;
+                continue;
+            }
+        }
+        ip += 1;
+    }
+
+    let last_lit = n - anchor;
+    let token_lit = last_lit.min(15) as u8;
+    out.push(token_lit << 4);
+    if last_lit >= 15 {
+        lz4_emit_len(&mut out, last_lit - 15);
+    }
+    out.extend_from_slice(&src[anchor..n]);
+    out
+}
+
+fn lz4_decompress_block(src: &[u8], expected_len: usize) -> std::io::Result<Vec<u8>> {
+    let invalid = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
+    if expected_len > MAX_COMPRESSIBLE_BLOB_BYTES {
+        return Err(invalid("compressed blob exceeds max size"));
+    }
+    let mut out = Vec::with_capacity(expected_len);
+    let mut ip = 0usize;
+    let n = src.len();
+
+    while ip < n {
+        let token = src[ip];
+        ip += 1;
+
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                if ip >= n {
+                    return Err(invalid("truncated lz4 literal length"));
+                }
+                let b = src[ip] as usize;
+                ip += 1;
+                lit_len = lit_len
+                    .checked_add(b)
+                    .ok_or_else(|| invalid("lz4 literal length overflow"))?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+
+        let lit_end = ip
+            .checked_add(lit_len)
+            .ok_or_else(|| invalid("lz4 literal bounds overflow"))?;
+        if lit_end > n {
+            return Err(invalid("truncated lz4 literals"));
+        }
+        if out.len().saturating_add(lit_len) > expected_len {
+            return Err(invalid("lz4 output overflow"));
+        }
+        out.extend_from_slice(&src[ip..lit_end]);
+        ip = lit_end;
+
+        if ip >= n {
+            break;
+        }
+        if ip + 2 > n {
+            return Err(invalid("truncated lz4 match offset"));
+        }
+        let offset = u16::from_le_bytes([src[ip], src[ip + 1]]) as usize;
+        ip += 2;
+        if offset == 0 || offset > out.len() {
+            return Err(invalid("invalid lz4 match offset"));
+        }
+
+        let mut match_len = ((token & 0x0F) as usize) + 4;
+        if (token & 0x0F) == 15 {
+            loop {
+                if ip >= n {
+                    return Err(invalid("truncated lz4 match length"));
+                }
+                let b = src[ip] as usize;
+                ip += 1;
+                match_len = match_len
+                    .checked_add(b)
+                    .ok_or_else(|| invalid("lz4 match length overflow"))?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+
+        if out.len().saturating_add(match_len) > expected_len {
+            return Err(invalid("lz4 match output overflow"));
+        }
+        let start = out.len() - offset;
+        for i in 0..match_len {
+            let b = out[start + i];
+            out.push(b);
+        }
+    }
+
+    if out.len() != expected_len {
+        return Err(invalid("lz4 decompressed length mismatch"));
+    }
+    Ok(out)
+}
+
+fn compress_blob_if_smaller(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 64 || raw.len() > MAX_COMPRESSIBLE_BLOB_BYTES {
+        return None;
+    }
+    let compressed = lz4_compress_block(raw);
+    let total_len = BLOB_LZ4_MAGIC.len() + 4 + compressed.len();
+    if total_len >= raw.len() {
+        return None;
+    }
+    let mut wrapped = Vec::with_capacity(total_len);
+    wrapped.extend_from_slice(BLOB_LZ4_MAGIC);
+    wrapped.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    wrapped.extend_from_slice(&compressed);
+    Some(wrapped)
+}
+
+fn decode_blob_bytes(stored: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    if stored.len() >= 12 && &stored[..8] == BLOB_LZ4_MAGIC {
+        let expected_len =
+            u32::from_le_bytes([stored[8], stored[9], stored[10], stored[11]]) as usize;
+        lz4_decompress_block(&stored[12..], expected_len)
+    } else {
+        Ok(stored)
+    }
+}
+
+fn write_blob(path: &Path, raw: &[u8]) -> std::io::Result<usize> {
+    if let Some(compressed) = compress_blob_if_smaller(raw) {
+        atomic_write(path, &compressed)?;
+        Ok(compressed.len())
+    } else {
+        atomic_write(path, raw)?;
+        Ok(raw.len())
+    }
+}
+
+fn read_blob(path: &Path) -> std::io::Result<Vec<u8>> {
+    let stored = fs::read(path)?;
+    decode_blob_bytes(stored)
+}
+
 struct SnapshotStoreInner {
     dir: PathBuf,
     records: Vec<SnapshotRecord>,
@@ -346,17 +545,15 @@ impl SnapshotStore {
             } else {
                 let mut write_err = None;
                 if let Some(b) = before {
-                    if let Err(err) = atomic_write(&guard.before_blob_path(&id), b) {
-                        write_err = Some(err);
-                    } else {
-                        stored_bytes += b.len();
+                    match write_blob(&guard.before_blob_path(&id), b) {
+                        Ok(written) => stored_bytes += written,
+                        Err(err) => write_err = Some(err),
                     }
                 }
                 if write_err.is_none() {
-                    if let Err(err) = atomic_write(&guard.after_blob_path(&id), after) {
-                        write_err = Some(err);
-                    } else {
-                        stored_bytes += after.len();
+                    match write_blob(&guard.after_blob_path(&id), after) {
+                        Ok(written) => stored_bytes += written,
+                        Err(err) => write_err = Some(err),
                     }
                 }
                 if let Some(err) = write_err {
@@ -445,15 +642,16 @@ impl SnapshotStore {
 
         let mut guard = self.inner.lock().unwrap();
         if restorable {
-            if let Err(err) = fs::create_dir_all(guard.blobs_dir())
-                .and_then(|_| atomic_write(&guard.before_blob_path(&id), before))
+            match fs::create_dir_all(guard.blobs_dir())
+                .and_then(|_| write_blob(&guard.before_blob_path(&id), before))
             {
-                guard.remove_blobs(&id);
-                tracing::warn!("failed to write delete snapshot: {err}");
-                restorable = false;
-                final_skip = Some(format!("snapshot write error: {err}"));
-            } else {
-                stored_bytes = before.len();
+                Ok(written) => stored_bytes = written,
+                Err(err) => {
+                    guard.remove_blobs(&id);
+                    tracing::warn!("failed to write delete snapshot: {err}");
+                    restorable = false;
+                    final_skip = Some(format!("snapshot write error: {err}"));
+                }
             }
         }
 
@@ -530,11 +728,9 @@ impl SnapshotStore {
         let mut guard = self.inner.lock().unwrap();
         if restorable {
             let res = fs::create_dir_all(guard.blobs_dir()).and_then(|_| {
-                atomic_write(&guard.before_blob_path(&id), source_bytes)?;
-                stored_bytes += source_bytes.len();
+                stored_bytes += write_blob(&guard.before_blob_path(&id), source_bytes)?;
                 if let Some(db) = dest_before {
-                    atomic_write(&guard.dest_before_blob_path(&id), db)?;
-                    stored_bytes += db.len();
+                    stored_bytes += write_blob(&guard.dest_before_blob_path(&id), db)?;
                 }
                 Ok(())
             });
@@ -624,9 +820,9 @@ impl SnapshotStore {
                 .find(|r| r.id == id)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("snapshot not found: {id}"))?;
-            let before = fs::read(guard.before_blob_path(id)).ok();
-            let after = fs::read(guard.after_blob_path(id)).ok();
-            let dest_before = fs::read(guard.dest_before_blob_path(id)).ok();
+            let before = read_blob(&guard.before_blob_path(id)).ok();
+            let after = read_blob(&guard.after_blob_path(id)).ok();
+            let dest_before = read_blob(&guard.dest_before_blob_path(id)).ok();
             (rec, before, after, dest_before)
         };
 
@@ -794,7 +990,7 @@ impl SnapshotStore {
             }
             let before = if rec.existed {
                 Some(
-                    fs::read(guard.before_blob_path(id))
+                    read_blob(&guard.before_blob_path(id))
                         .with_context(|| format!("missing snapshot blob for {id}"))?,
                 )
             } else {
@@ -802,7 +998,7 @@ impl SnapshotStore {
             };
             let dest_before = if rec.dest_existed {
                 Some(
-                    fs::read(guard.dest_before_blob_path(id))
+                    read_blob(&guard.dest_before_blob_path(id))
                         .with_context(|| format!("missing destination snapshot blob for {id}"))?,
                 )
             } else {
@@ -1319,5 +1515,23 @@ mod tests {
 
         let after_real = "a\nb_mod\nc\n";
         assert_eq!(count_line_changes(before, after_real), (1, 1));
+    }
+
+    #[test]
+    fn blob_lz4_roundtrip_and_raw_compat() {
+        let repetitive = "fn main() { println!(\"你好世界\"); }\r\n".repeat(200);
+        let compressed = compress_blob_if_smaller(repetitive.as_bytes())
+            .expect("repetitive text should compress");
+        assert!(compressed.len() < repetitive.len() / 2);
+        let decoded = decode_blob_bytes(compressed).expect("decode should succeed");
+        assert_eq!(decoded, repetitive.as_bytes());
+
+        // Legacy uncompressed blobs remain readable verbatim
+        let raw_legacy = b"plain legacy uncompressed blob".to_vec();
+        let legacy_decoded = decode_blob_bytes(raw_legacy.clone()).expect("legacy decode");
+        assert_eq!(legacy_decoded, raw_legacy);
+
+        // Tiny blobs skip compression
+        assert!(compress_blob_if_smaller(b"tiny").is_none());
     }
 }

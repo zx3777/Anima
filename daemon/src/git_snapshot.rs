@@ -117,6 +117,14 @@ pub struct GitSnapshotSession {
     cold_timeout: Duration,
     compression: u8,
     reuse_index: bool,
+    respect_autocrlf: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GitExecOpts {
+    timeout: Duration,
+    compression: u8,
+    respect_autocrlf: bool,
 }
 
 /// Conservative fast-path filter that skips before/after tree snapshots for
@@ -375,14 +383,11 @@ async fn run_git_bytes(
     index_file: Option<&Path>,
     alternates: Option<&Path>,
     args: &[&str],
-    timeout: Duration,
-    compression: u8,
+    opts: GitExecOpts,
 ) -> Option<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.arg("-c")
         .arg("core.quotepath=false")
-        .arg("-c")
-        .arg("core.autocrlf=false")
         .arg("-c")
         .arg("core.safecrlf=false")
         .arg("-c")
@@ -390,7 +395,10 @@ async fn run_git_bytes(
         .arg("-c")
         .arg("core.fsmonitor=false")
         .arg("-c")
-        .arg(format!("core.compression={compression}"));
+        .arg(format!("core.compression={}", opts.compression));
+    if !opts.respect_autocrlf {
+        cmd.arg("-c").arg("core.autocrlf=false");
+    }
     if work_tree.is_some() {
         cmd.arg("-c").arg("core.bare=false");
     }
@@ -420,7 +428,7 @@ async fn run_git_bytes(
         buf
     });
 
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
+    let status = match tokio::time::timeout(opts.timeout, child.wait()).await {
         Ok(Ok(s)) => s,
         _ => {
             let _ = child.kill().await;
@@ -494,8 +502,7 @@ async fn capture_tree_oid_with_index(
     work_tree: &Path,
     idx_path: &Path,
     alternates: Option<&Path>,
-    timeout: Duration,
-    compression: u8,
+    opts: GitExecOpts,
 ) -> Option<String> {
     run_git_bytes(
         shadow_dir,
@@ -503,8 +510,7 @@ async fn capture_tree_oid_with_index(
         Some(idx_path),
         alternates,
         &["add", "-A"],
-        timeout,
-        compression,
+        opts,
     )
     .await?;
 
@@ -514,8 +520,7 @@ async fn capture_tree_oid_with_index(
         Some(idx_path),
         alternates,
         &["write-tree"],
-        timeout,
-        compression,
+        opts,
     )
     .await?;
 
@@ -534,6 +539,7 @@ struct CaptureOpts {
     is_cold_hint: bool,
     compression: u8,
     reuse_index: bool,
+    respect_autocrlf: bool,
 }
 
 async fn capture_tree_oid(
@@ -555,8 +561,11 @@ async fn capture_tree_oid(
             work_tree,
             &idx_path,
             alternates,
-            eff_timeout,
-            opts.compression,
+            GitExecOpts {
+                timeout: eff_timeout,
+                compression: opts.compression,
+                respect_autocrlf: opts.respect_autocrlf,
+            },
         )
         .await;
     }
@@ -580,8 +589,11 @@ async fn capture_tree_oid(
         work_tree,
         &idx_path,
         alternates,
-        eff_timeout,
-        opts.compression,
+        GitExecOpts {
+            timeout: eff_timeout,
+            compression: opts.compression,
+            respect_autocrlf: opts.respect_autocrlf,
+        },
     )
     .await;
     if first.is_some() {
@@ -596,8 +608,11 @@ async fn capture_tree_oid(
             work_tree,
             &idx_path,
             alternates,
-            opts.cold_timeout,
-            opts.compression,
+            GitExecOpts {
+                timeout: opts.cold_timeout,
+                compression: opts.compression,
+                respect_autocrlf: opts.respect_autocrlf,
+            },
         )
         .await;
         if retry.is_none() {
@@ -649,6 +664,37 @@ pub fn parse_diff_tree_raw_z(raw: &[u8]) -> Vec<GitDiffEntry> {
     entries
 }
 
+async fn read_before_blob(
+    repo: &SingleRepoSession,
+    entry: &GitDiffEntry,
+    opts: GitExecOpts,
+) -> Option<Vec<u8>> {
+    if opts.respect_autocrlf {
+        let spec = format!("{}:{}", repo.before_tree, entry.rel_path);
+        if let Some(filtered) = run_git_bytes(
+            &repo.shadow_dir_git,
+            Some(&repo.work_tree_git),
+            None,
+            repo.real_git_objects.as_deref(),
+            &["cat-file", "--filters", &spec],
+            opts,
+        )
+        .await
+        {
+            return Some(filtered);
+        }
+    }
+    run_git_bytes(
+        &repo.shadow_dir_git,
+        None,
+        None,
+        repo.real_git_objects.as_deref(),
+        &["cat-file", "blob", &entry.old_oid],
+        opts,
+    )
+    .await
+}
+
 impl GitSnapshotSession {
     pub async fn prepare_before(ctx: &ToolContext, cwd: &Path, command_line: &str) -> Option<Self> {
         let snap_cfg = ctx.config_snapshot().snapshots;
@@ -678,6 +724,7 @@ impl GitSnapshotSession {
         let max_object_bytes = snap_cfg.exec_shadow_max_bytes.max(1024 * 1024);
         let max_walk_entries = snap_cfg.exec_shadow_max_objects.max(256);
         let reuse_index = snap_cfg.exec_snapshot_reuse_index;
+        let respect_autocrlf = snap_cfg.exec_snapshot_respect_autocrlf;
 
         let mut repos = Vec::with_capacity(targets.len());
         for (work_tree_raw, real_git_objects_raw) in targets {
@@ -685,6 +732,7 @@ impl GitSnapshotSession {
             let real_git_objects = real_git_objects_raw
                 .as_deref()
                 .map(strip_windows_verbatim_prefix);
+            let repo_respect_autocrlf = respect_autocrlf && real_git_objects.is_some();
             let hash = fnv1a_hex(&work_tree_git.to_string_lossy().to_ascii_lowercase());
             let shadow_dir_git = strip_windows_verbatim_prefix(&shadow_base.join(hash));
 
@@ -710,6 +758,7 @@ impl GitSnapshotSession {
                     is_cold_hint: created_fresh,
                     compression,
                     reuse_index,
+                    respect_autocrlf: repo_respect_autocrlf,
                 },
             )
             .await
@@ -736,6 +785,7 @@ impl GitSnapshotSession {
             cold_timeout,
             compression,
             reuse_index,
+            respect_autocrlf,
         })
     }
 
@@ -747,6 +797,7 @@ impl GitSnapshotSession {
     ) -> Option<ExecSnapshotOutcome> {
         let mut all_changes: Vec<(usize, GitDiffEntry)> = Vec::new();
         for (idx, repo) in self.repos.iter().enumerate() {
+            let repo_respect_autocrlf = self.respect_autocrlf && repo.real_git_objects.is_some();
             let Some(after_tree) = capture_tree_oid(
                 &repo.shadow_dir_git,
                 &repo.work_tree_git,
@@ -757,6 +808,7 @@ impl GitSnapshotSession {
                     is_cold_hint: false,
                     compression: self.compression,
                     reuse_index: self.reuse_index,
+                    respect_autocrlf: repo_respect_autocrlf,
                 },
             )
             .await
@@ -782,8 +834,11 @@ impl GitSnapshotSession {
                     &repo.before_tree,
                     &after_tree,
                 ],
-                self.timeout,
-                self.compression,
+                GitExecOpts {
+                    timeout: self.timeout,
+                    compression: self.compression,
+                    respect_autocrlf: repo_respect_autocrlf,
+                },
             )
             .await
             else {
@@ -841,14 +896,15 @@ impl GitSnapshotSession {
                     }
                 }
                 GitChangeKind::Modified => {
-                    let before_bytes = run_git_bytes(
-                        &repo.shadow_dir_git,
-                        None,
-                        None,
-                        repo.real_git_objects.as_deref(),
-                        &["cat-file", "blob", &entry.old_oid],
-                        self.timeout,
-                        self.compression,
+                    let before_bytes = read_before_blob(
+                        repo,
+                        &entry,
+                        GitExecOpts {
+                            timeout: self.timeout,
+                            compression: self.compression,
+                            respect_autocrlf: self.respect_autocrlf
+                                && repo.real_git_objects.is_some(),
+                        },
                     )
                     .await;
                     let after_res = fs::read(&canonical);
@@ -873,14 +929,15 @@ impl GitSnapshotSession {
                     }
                 }
                 GitChangeKind::Deleted => {
-                    let before_opt = run_git_bytes(
-                        &repo.shadow_dir_git,
-                        None,
-                        None,
-                        repo.real_git_objects.as_deref(),
-                        &["cat-file", "blob", &entry.old_oid],
-                        self.timeout,
-                        self.compression,
+                    let before_opt = read_before_blob(
+                        repo,
+                        &entry,
+                        GitExecOpts {
+                            timeout: self.timeout,
+                            compression: self.compression,
+                            respect_autocrlf: self.respect_autocrlf
+                                && repo.real_git_objects.is_some(),
+                        },
                     )
                     .await;
                     let Some(before) = before_opt else {
