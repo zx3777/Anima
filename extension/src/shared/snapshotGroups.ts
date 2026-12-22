@@ -102,6 +102,8 @@ export function extractTurnSummary(replyText: string, maxChars = 20): string {
     .replace(/^\s*[#>*\-`]+\s*/gm, '')
     .replace(/[*_`~]/g, '')
     .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^(?:Gemini|ChatGPT|Claude)\s*(?:说|說|said)\s*[:：]?\s*/i, '')
     .trim();
   if (!cleaned) return '';
   const chars = [...cleaned];

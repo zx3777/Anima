@@ -53,3 +53,14 @@ test('truncates long summary to 20-char preview', () => {
   assert.equal(full, '已重构登录模块并补齐所有单元测试，现在全部通过。');
   assert.equal(formatSummaryPreview(full, 20), '已重构登录模块并补齐所有单元测试，现在全…');
 });
+
+test('extractTurnSummary strips leading assistant speaker prefix', () => {
+  assert.equal(
+    extractTurnSummary('Gemini 说 已通过原子批量编辑完成修改', 20),
+    '已通过原子批量编辑完成修改',
+  );
+  assert.equal(
+    extractTurnSummary('Gemini said: Updated all three README files.', 20),
+    'Updated all three RE…',
+  );
+});

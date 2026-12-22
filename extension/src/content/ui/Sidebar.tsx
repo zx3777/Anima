@@ -163,6 +163,21 @@ function formatRelativeTime(tsMs: number): string {
   return `${Math.floor(diffHr / 24)}d`;
 }
 
+function formatAbsoluteTime(tsMs: number): string {
+  const d = new Date(tsMs);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+const SNAPSHOT_MUTATING_TOOLS = new Set([
+  'write_file',
+  'edit_file',
+  'batch_edit',
+  'move_file',
+  'delete_file',
+]);
+
 function renderUnifiedDiffLines(diffText: string) {
   return parseUnifiedDiff(diffText).map((line, idx) => {
     const cls = line.kind === 'context' ? 'anima-diff-line' : `anima-diff-line ${line.kind}`;
@@ -221,7 +236,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
   const [confirmRestoreTurnId, setConfirmRestoreTurnId] = useState<string | null>(null);
   const [restoringTurnId, setRestoringTurnId] = useState<string | null>(null);
   const turnRoundRef = useRef(0);
-  const activeTurnRef = useRef<{ turn_id: string; turn_round: number } | null>(null);
+  const activeTurnRef = useRef<{ turn_id: string; turn_round?: number; hasSnapshot: boolean } | null>(null);
   const runningBatchRef = useRef(0);
   const turnAnchorMapRef = useRef<Map<string, WeakRef<Element>>>(new Map());
   const pendingEndTurnRef = useRef<{ text: string; since: number } | null>(null);
@@ -518,10 +533,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
         endTurnTimerRef.current = null;
       }
       if (!activeTurnRef.current) {
-        const nextRound = ++turnRoundRef.current;
         activeTurnRef.current = {
           turn_id: `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
-          turn_round: nextRound,
+          turn_round: undefined,
+          hasSnapshot: false,
         };
       }
       const batchTurn = activeTurnRef.current;
@@ -537,15 +552,27 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
         const execRes = await executeBatchCalls(
           calls.map(q => q.call),
           async call => {
+            const isMutating = SNAPSHOT_MUTATING_TOOLS.has(call.name);
+            if (isMutating && batchTurn.turn_round === undefined) {
+              batchTurn.turn_round = ++turnRoundRef.current;
+            }
+            const turnMeta =
+              batchTurn.turn_round !== undefined
+                ? { turn_id: batchTurn.turn_id, turn_round: batchTurn.turn_round }
+                : undefined;
             const res = await sendRuntime({
               type: 'ANIMA_CALL_TOOL',
               name: call.name,
               arguments: call.arguments,
-              turn: batchTurn,
+              ...(turnMeta ? { turn: turnMeta } : {}),
             });
+            const isError = !res?.ok || Boolean(res?.isError);
+            if (isMutating && !isError) {
+              batchTurn.hasSnapshot = true;
+            }
             return {
               text: res?.ok ? String(res.text ?? '') : String(res?.error ?? 'Execution failed'),
-              isError: !res?.ok || Boolean(res?.isError),
+              isError,
             };
           },
         );
@@ -901,6 +928,16 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
             }
             const finishedTurn = activeTurnRef.current;
             activeTurnRef.current = null;
+            if (!finishedTurn.hasSnapshot) {
+              turnAnchorMapRef.current.delete(finishedTurn.turn_id);
+              if (
+                finishedTurn.turn_round !== undefined &&
+                turnRoundRef.current === finishedTurn.turn_round
+              ) {
+                turnRoundRef.current = Math.max(0, turnRoundRef.current - 1);
+              }
+              return;
+            }
             if (latestReply?.source) {
               turnAnchorMapRef.current.set(finishedTurn.turn_id, new WeakRef(latestReply.source));
             }
@@ -1958,7 +1995,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
               </div>
             ) : (
               <>
-                {turnGroups.slice(0, snapVisibleGroups).map((group, groupIdx) => {
+                {(() => {
+                  const firstTurnGroupKey = turnGroups.find(g => g.isTurnGroup)?.key;
+                  return turnGroups.slice(0, snapVisibleGroups).map(group => {
                   const renderCard = (item: SnapshotRecord) => {
                     const isExpanded = expandedSnapId === item.id;
                     const diffRes = snapDiffCache[`${item.id}:${snapDiffMode}`];
@@ -1969,7 +2008,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                             <span className="anima-badge builtin">{item.tool}</span>
-                            <span className="anima-muted" style={{ fontSize: 11 }}>
+                            <span
+                              className="anima-muted"
+                              style={{ fontSize: 11 }}
+                              title={formatAbsoluteTime(item.timestamp_ms)}
+                            >
                               {formatRelativeTime(item.timestamp_ms)}
                             </span>
                             {!item.existed && item.restorable && (
@@ -2089,7 +2132,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
                   }
 
                   const turnId = group.turnId;
-                  const isTurnOpen = group.key in toggledTurnKeys ? toggledTurnKeys[group.key] : groupIdx === 0;
+                  const isTurnOpen = group.key in toggledTurnKeys ? toggledTurnKeys[group.key] : group.key === firstTurnGroupKey;
                   const isNoteOpen = Boolean(expandedNoteKeys[group.key]);
                   const canLocate = Boolean(turnAnchorMapRef.current.get(turnId)?.deref()?.isConnected);
                   const isConfirmingTurn = confirmRestoreTurnId === turnId;
@@ -2120,7 +2163,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
                               <span className="anima-stat-add">+{group.totalAdded}</span>{' '}
                               <span className="anima-stat-del">-{group.totalRemoved}</span>
                             </span>
-                            <span className="anima-muted" style={{ fontSize: 11 }}>
+                            <span
+                              className="anima-muted"
+                              style={{ fontSize: 11 }}
+                              title={formatAbsoluteTime(group.latestTimestampMs)}
+                            >
                               {formatRelativeTime(group.latestTimestampMs)}
                             </span>
                           </div>
@@ -2196,7 +2243,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
                       )}
                     </div>
                   );
-                })}
+                  });
+                })()}
 
                 {turnGroups.length > snapVisibleGroups && (
                   <button

@@ -650,6 +650,8 @@ export const ANIMA_SHADOW_CSS = `
   border: 1px solid var(--anima-border);
   border-radius: 8px;
   overflow: hidden;
+  flex-shrink: 0;
+  min-width: 0;
   background: var(--anima-pre-bg, var(--anima-subbox-bg));
 }
 
@@ -657,6 +659,7 @@ export const ANIMA_SHADOW_CSS = `
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 5px 8px;
   border-bottom: 1px solid var(--anima-border);
@@ -726,10 +729,11 @@ export const ANIMA_SHADOW_CSS = `
 }
 
 .anima-turn-group {
+  flex-shrink: 0;
+  min-width: 0;
   border: 1px solid var(--anima-border);
   border-radius: 10px;
   background: var(--anima-card-bg);
-  margin-bottom: 8px;
   overflow: hidden;
 }
 
@@ -741,6 +745,7 @@ export const ANIMA_SHADOW_CSS = `
   padding: 8px 10px;
   cursor: pointer;
   user-select: none;
+  flex-shrink: 0;
 }
 
 .anima-turn-head:hover {
@@ -776,10 +781,14 @@ export const ANIMA_SHADOW_CSS = `
   flex-direction: column;
   gap: 8px;
   background: var(--anima-subbox-bg);
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .anima-turn-body .anima-card {
   margin-bottom: 0;
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .anima-diff-line.add {
