@@ -1153,10 +1153,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
   }, []);
 
   // Batch DOM mutations. The timer also checks the context when the page is idle.
+  // Fall back to setTimeout while the tab is hidden/occluded because Chromium
+  // pauses requestAnimationFrame when another window covers the browser.
   useEffect(() => {
     let frame: number | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const scan = () => {
       frame = undefined;
+      timer = undefined;
       if (!isActive()) return;
       try {
         scanDomCalls();
@@ -1170,7 +1174,31 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
       }
     };
     const scheduleScan = () => {
+      if (document.hidden) {
+        if (frame !== undefined) {
+          cancelAnimationFrame(frame);
+          frame = undefined;
+        }
+        timer ??= setTimeout(scan, 100);
+        return;
+      }
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
       frame ??= requestAnimationFrame(scan);
+    };
+    const onVisibility = () => {
+      if (!isActive()) return;
+      if (document.hidden && frame !== undefined) {
+        cancelAnimationFrame(frame);
+        frame = undefined;
+        timer ??= setTimeout(scan, 100);
+      } else if (!document.hidden && timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+        frame ??= requestAnimationFrame(scan);
+      }
     };
     const observer = new MutationObserver(scheduleScan);
     observer.observe(document.documentElement, {
@@ -1178,13 +1206,16 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
       subtree: true,
       characterData: true,
     });
+    document.addEventListener('visibilitychange', onVisibility);
     const interval = setInterval(() => {
       if (isActive()) scheduleScan();
     }, 600);
     return () => {
       observer.disconnect();
+      document.removeEventListener('visibilitychange', onVisibility);
       clearInterval(interval);
       if (frame !== undefined) cancelAnimationFrame(frame);
+      if (timer !== undefined) clearTimeout(timer);
     };
   }, [isActive, scanDomCalls, syncInlineChip]);
 
