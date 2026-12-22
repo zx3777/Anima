@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod config;
+pub mod git_snapshot;
 pub mod grants;
 pub mod mcp;
 pub mod process;

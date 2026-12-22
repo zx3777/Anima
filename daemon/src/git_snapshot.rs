@@ -1,0 +1,695 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
+
+use crate::config::SnapshotsConfig;
+use crate::snapshots::SnapshotTurn;
+use crate::tools::ToolContext;
+
+const SHADOW_MAX_OBJECT_BYTES: u64 = 100 * 1024 * 1024;
+const SHADOW_SIZE_WALK_LIMIT: usize = 8_192;
+
+const DEFAULT_SHADOW_EXCLUDE: &str = "\
+.git/
+node_modules/
+.venv/
+venv/
+__pycache__/
+target/
+dist/
+build/
+.next/
+.nuxt/
+.cache/
+.idea/
+.DS_Store
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+*.o
+*.a
+*.zip
+*.tar
+*.gz
+*.7z
+*.rar
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.mp3
+*.wav
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.ico
+*.pdf
+*.bin
+*.onnx
+*.pt
+*.safetensors
+*.sqlite
+*.db
+";
+
+const REAL_REPO_SHADOW_EXCLUDE: &str = ".git/\n";
+
+static SHADOW_INIT_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn shadow_init_lock() -> &'static tokio::sync::Mutex<()> {
+    SHADOW_INIT_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitDiffEntry {
+    pub kind: GitChangeKind,
+    pub old_oid: String,
+    pub rel_path: String,
+}
+
+pub struct ExecSnapshotOutcome {
+    pub recorded_count: usize,
+    pub skipped_note: Option<String>,
+}
+
+pub struct GitSnapshotSession {
+    work_tree_raw: PathBuf,
+    work_tree_git: PathBuf,
+    shadow_dir_git: PathBuf,
+    real_git_objects: Option<PathBuf>,
+    before_tree: String,
+    timeout: Duration,
+}
+
+/// Conservative fast-path filter that skips before/after tree snapshots for
+/// clearly read-only commands without shell redirections or chaining.
+pub fn is_likely_readonly_command(command_line: &str) -> bool {
+    let trimmed = command_line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains('>')
+        || trimmed.contains('|')
+        || trimmed.contains('&')
+        || trimmed.contains(';')
+        || trimmed.contains('`')
+        || trimmed.contains("$(")
+        || trimmed.contains('\n')
+    {
+        return false;
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.is_empty() {
+        return true;
+    }
+
+    let raw_head = tokens[0].trim_matches(|c| c == '"' || c == '\'');
+    let head = Path::new(raw_head)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw_head)
+        .to_ascii_lowercase();
+    let head = head.strip_suffix(".exe").unwrap_or(&head);
+
+    if tokens.len() == 2 && matches!(tokens[1], "--version" | "-v" | "-V" | "version") {
+        return true;
+    }
+
+    if matches!(
+        head,
+        "ls" | "dir"
+            | "pwd"
+            | "echo"
+            | "cat"
+            | "type"
+            | "head"
+            | "tail"
+            | "wc"
+            | "where"
+            | "which"
+            | "whoami"
+            | "hostname"
+            | "date"
+            | "ver"
+            | "uname"
+            | "rg"
+            | "grep"
+            | "findstr"
+            | "tree"
+            | "stat"
+            | "file"
+            | "env"
+            | "printenv"
+            | "ps"
+            | "tasklist"
+    ) {
+        return true;
+    }
+
+    if head == "git" {
+        return tokens.get(1).is_some_and(|sub| {
+            matches!(
+                *sub,
+                "status"
+                    | "log"
+                    | "diff"
+                    | "show"
+                    | "rev-parse"
+                    | "describe"
+                    | "ls-files"
+                    | "blame"
+                    | "shortlog"
+            )
+        });
+    }
+
+    false
+}
+
+/// Strips Windows `\\?\` verbatim prefixes that Git for Windows / MSYS2 cannot
+/// consume in `GIT_DIR` / `GIT_WORK_TREE` / `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn fnv1a_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn find_snapshot_root(cwd: &Path, allowed_roots: &[PathBuf]) -> (PathBuf, Option<PathBuf>) {
+    let matching_root = allowed_roots
+        .iter()
+        .filter(|r| cwd.starts_with(r))
+        .max_by_key(|r| r.as_os_str().len())
+        .cloned();
+
+    let stop_at = matching_root.as_deref().unwrap_or(cwd);
+    let mut cur = Some(cwd);
+    while let Some(dir) = cur {
+        let objects = dir.join(".git").join("objects");
+        if objects.is_dir() {
+            return (dir.to_path_buf(), Some(objects));
+        }
+        if dir == stop_at {
+            break;
+        }
+        cur = dir.parent();
+    }
+
+    (stop_at.to_path_buf(), None)
+}
+
+fn dir_size_exceeds(root: &Path, max_bytes: u64) -> bool {
+    let mut total: u64 = 0;
+    let mut visited: usize = 0;
+    for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
+        visited += 1;
+        if visited > SHADOW_SIZE_WALK_LIMIT {
+            return true;
+        }
+        if entry.file_type().is_file() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            total = total.saturating_add(meta.len());
+            if total > max_bytes {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn run_git_bytes(
+    git_dir: &Path,
+    work_tree: Option<&Path>,
+    index_file: Option<&Path>,
+    alternates: Option<&Path>,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-c")
+        .arg("core.quotepath=false")
+        .arg("-c")
+        .arg("core.autocrlf=false")
+        .arg("-c")
+        .arg("core.safecrlf=false")
+        .arg("-c")
+        .arg("core.longpaths=true")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("core.compression=0");
+    if work_tree.is_some() {
+        cmd.arg("-c").arg("core.bare=false");
+    }
+    cmd.args(args)
+        .env("GIT_DIR", git_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    if let Some(wt) = work_tree {
+        cmd.env("GIT_WORK_TREE", wt).current_dir(wt);
+    }
+    if let Some(idx) = index_file {
+        cmd.env("GIT_INDEX_FILE", idx);
+    }
+    if let Some(alt) = alternates {
+        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let stdout_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf).await;
+        buf
+    });
+
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(s)) => s,
+        _ => {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            return None;
+        }
+    };
+
+    if !status.success() {
+        return None;
+    }
+
+    tokio::time::timeout(Duration::from_secs(1), stdout_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+}
+
+async fn ensure_shadow_repo(
+    shadow_dir: &Path,
+    has_real_git: bool,
+    timeout: Duration,
+) -> Option<()> {
+    let _lock = shadow_init_lock().lock().await;
+    let objects_dir = shadow_dir.join("objects");
+    if objects_dir.is_dir() && dir_size_exceeds(&objects_dir, SHADOW_MAX_OBJECT_BYTES) {
+        let _ = fs::remove_dir_all(shadow_dir);
+    }
+
+    if !shadow_dir.join("HEAD").is_file() {
+        fs::create_dir_all(shadow_dir).ok()?;
+        let mut init_cmd = Command::new("git");
+        init_cmd
+            .args(["init", "--bare", "--quiet"])
+            .arg(shadow_dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = init_cmd.spawn().ok()?;
+        let status = match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                let _ = child.kill().await;
+                return None;
+            }
+        };
+        if !status.success() {
+            return None;
+        }
+    }
+
+    let info_dir = shadow_dir.join("info");
+    let _ = fs::create_dir_all(&info_dir);
+    let exclude_content = if has_real_git {
+        REAL_REPO_SHADOW_EXCLUDE
+    } else {
+        DEFAULT_SHADOW_EXCLUDE
+    };
+    let _ = fs::write(info_dir.join("exclude"), exclude_content);
+    Some(())
+}
+
+async fn capture_tree_oid(
+    shadow_dir: &Path,
+    work_tree: &Path,
+    alternates: Option<&Path>,
+    timeout: Duration,
+) -> Option<String> {
+    let idx_path = shadow_dir.join(format!("tmp_idx_{}", uuid::Uuid::new_v4().simple()));
+    let _guard = TempFileGuard(idx_path.clone());
+
+    run_git_bytes(
+        shadow_dir,
+        Some(work_tree),
+        Some(&idx_path),
+        alternates,
+        &["add", "-A"],
+        timeout,
+    )
+    .await?;
+
+    let out = run_git_bytes(
+        shadow_dir,
+        Some(work_tree),
+        Some(&idx_path),
+        alternates,
+        &["write-tree"],
+        timeout,
+    )
+    .await?;
+
+    let oid = String::from_utf8_lossy(&out).trim().to_string();
+    if oid.len() >= 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(oid)
+    } else {
+        None
+    }
+}
+
+/// Parses `git diff-tree -r --raw --no-renames -z <tree_a> <tree_b>` output.
+pub fn parse_diff_tree_raw_z(raw: &[u8]) -> Vec<GitDiffEntry> {
+    let parts: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+    let mut entries = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < parts.len() {
+        let meta = String::from_utf8_lossy(parts[i]);
+        let path_bytes = parts[i + 1];
+        i += 2;
+
+        if !meta.starts_with(':') || path_bytes.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = meta[1..].split_whitespace().collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let old_mode = cols[0];
+        let new_mode = cols[1];
+        if old_mode == "160000" || new_mode == "160000" {
+            continue;
+        }
+        let old_oid = cols[2].to_string();
+        let status = cols[4];
+        let kind = match status.as_bytes().first().copied() {
+            Some(b'A') => GitChangeKind::Added,
+            Some(b'M') | Some(b'T') => GitChangeKind::Modified,
+            Some(b'D') => GitChangeKind::Deleted,
+            _ => continue,
+        };
+        let rel_path = String::from_utf8_lossy(path_bytes).to_string();
+        entries.push(GitDiffEntry {
+            kind,
+            old_oid,
+            rel_path,
+        });
+    }
+    entries
+}
+
+impl GitSnapshotSession {
+    pub async fn prepare_before(
+        ctx: &ToolContext,
+        cwd: &Path,
+        command_line: &str,
+    ) -> Option<Self> {
+        let snap_cfg = ctx.config_snapshot().snapshots;
+        if !snap_cfg.enabled || !snap_cfg.snapshot_exec_command {
+            return None;
+        }
+        if is_likely_readonly_command(command_line) {
+            return None;
+        }
+
+        let roots = ctx.roots_snapshot();
+        let (work_tree_raw, real_git_objects_raw) = find_snapshot_root(cwd, &roots);
+        let work_tree_git = strip_windows_verbatim_prefix(&work_tree_raw);
+        let real_git_objects = real_git_objects_raw
+            .as_deref()
+            .map(strip_windows_verbatim_prefix);
+
+        let shadow_base = ctx.home_dir.join("shadow-git");
+        let hash = fnv1a_hex(&work_tree_git.to_string_lossy().to_ascii_lowercase());
+        let shadow_dir_git = strip_windows_verbatim_prefix(&shadow_base.join(hash));
+        let timeout = Duration::from_millis(snap_cfg.exec_snapshot_timeout_ms.clamp(500, 15_000));
+
+        ensure_shadow_repo(&shadow_dir_git, real_git_objects.is_some(), timeout).await?;
+
+        let before_tree = capture_tree_oid(
+            &shadow_dir_git,
+            &work_tree_git,
+            real_git_objects.as_deref(),
+            timeout,
+        )
+        .await?;
+
+        Some(Self {
+            work_tree_raw,
+            work_tree_git,
+            shadow_dir_git,
+            real_git_objects,
+            before_tree,
+            timeout,
+        })
+    }
+
+    pub async fn capture_after_and_record(
+        self,
+        ctx: &ToolContext,
+        snap_cfg: &SnapshotsConfig,
+        turn: Option<&SnapshotTurn>,
+    ) -> Option<ExecSnapshotOutcome> {
+        let after_tree = capture_tree_oid(
+            &self.shadow_dir_git,
+            &self.work_tree_git,
+            self.real_git_objects.as_deref(),
+            self.timeout,
+        )
+        .await?;
+
+        if after_tree == self.before_tree {
+            return None;
+        }
+
+        let diff_raw = run_git_bytes(
+            &self.shadow_dir_git,
+            None,
+            None,
+            self.real_git_objects.as_deref(),
+            &[
+                "diff-tree",
+                "-r",
+                "--raw",
+                "--no-renames",
+                "-z",
+                &self.before_tree,
+                &after_tree,
+            ],
+            self.timeout,
+        )
+        .await?;
+
+        let entries = parse_diff_tree_raw_z(&diff_raw);
+        if entries.is_empty() {
+            return None;
+        }
+
+        let max_files = snap_cfg.exec_snapshot_max_files.max(1);
+        if entries.len() > max_files {
+            return Some(ExecSnapshotOutcome {
+                recorded_count: 0,
+                skipped_note: Some(format!(
+                    "[snapshots: skipped ({} files changed, exceeds exec_snapshot_max_files={})]",
+                    entries.len(),
+                    max_files
+                )),
+            });
+        }
+
+        let mut recorded_count = 0usize;
+        for entry in entries {
+            let candidate = self.work_tree_raw.join(&entry.rel_path);
+            let canonical = ctx
+                .resolve_for_write(&candidate.to_string_lossy())
+                .unwrap_or(candidate);
+
+            match entry.kind {
+                GitChangeKind::Added => {
+                    let Ok(after_bytes) = fs::read(&canonical) else {
+                        continue;
+                    };
+                    if ctx
+                        .snapshots
+                        .record_text_change_with_turn(
+                            snap_cfg,
+                            "exec_command",
+                            &canonical,
+                            None,
+                            &after_bytes,
+                            None,
+                            turn,
+                        )
+                        .is_some()
+                    {
+                        recorded_count += 1;
+                    }
+                }
+                GitChangeKind::Modified => {
+                    let before_bytes = run_git_bytes(
+                        &self.shadow_dir_git,
+                        None,
+                        None,
+                        self.real_git_objects.as_deref(),
+                        &["cat-file", "blob", &entry.old_oid],
+                        self.timeout,
+                    )
+                    .await;
+                    let after_res = fs::read(&canonical);
+                    let (Some(before), Ok(after_bytes)) = (before_bytes, after_res) else {
+                        continue;
+                    };
+                    if before != after_bytes
+                        && ctx
+                            .snapshots
+                            .record_text_change_with_turn(
+                                snap_cfg,
+                                "exec_command",
+                                &canonical,
+                                Some(&before),
+                                &after_bytes,
+                                None,
+                                turn,
+                            )
+                            .is_some()
+                    {
+                        recorded_count += 1;
+                    }
+                }
+                GitChangeKind::Deleted => {
+                    let before_opt = run_git_bytes(
+                        &self.shadow_dir_git,
+                        None,
+                        None,
+                        self.real_git_objects.as_deref(),
+                        &["cat-file", "blob", &entry.old_oid],
+                        self.timeout,
+                    )
+                    .await;
+                    let Some(before) = before_opt else {
+                        continue;
+                    };
+                    if ctx
+                        .snapshots
+                        .record_delete_file_with_turn(snap_cfg, &canonical, &before, turn)
+                        .is_some()
+                    {
+                        recorded_count += 1;
+                    }
+                }
+            }
+        }
+
+        if recorded_count == 0 {
+            return None;
+        }
+
+        Some(ExecSnapshotOutcome {
+            recorded_count,
+            skipped_note: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readonly_command_detection() {
+        assert!(is_likely_readonly_command("git status"));
+        assert!(is_likely_readonly_command("git log -n 5"));
+        assert!(is_likely_readonly_command("python --version"));
+        assert!(is_likely_readonly_command("dir"));
+        assert!(!is_likely_readonly_command("echo hi > a.txt"));
+        assert!(!is_likely_readonly_command("python fix.py"));
+        assert!(!is_likely_readonly_command("git checkout -- a.txt"));
+        assert!(!is_likely_readonly_command("ls && touch a.txt"));
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_handles_windows_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\A:\AI\demo")),
+            PathBuf::from(r"A:\AI\demo")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\dir")),
+            PathBuf::from(r"\\srv\share\dir")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("/tmp/demo")),
+            PathBuf::from("/tmp/demo")
+        );
+    }
+
+    #[test]
+    fn parse_diff_tree_raw_z_handles_add_modify_delete_and_unicode() {
+        let z0 = "0".repeat(40);
+        let z1 = "1".repeat(40);
+        let z2 = "2".repeat(40);
+        let z3 = "3".repeat(40);
+        let z4 = "4".repeat(40);
+        let raw = format!(
+            ":000000 100644 {z0} {z1} A\0新建.txt\0\
+             :100644 100644 {z2} {z3} M\0src/main.rs\0\
+             :100644 000000 {z4} {z0} D\0old.txt\0\
+             :160000 160000 {z2} {z3} M\0submod\0"
+        );
+        let entries = parse_diff_tree_raw_z(raw.as_bytes());
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].kind, GitChangeKind::Added);
+        assert_eq!(entries[0].rel_path, "新建.txt");
+        assert_eq!(entries[1].kind, GitChangeKind::Modified);
+        assert_eq!(entries[1].rel_path, "src/main.rs");
+        assert_eq!(entries[2].kind, GitChangeKind::Deleted);
+        assert_eq!(entries[2].rel_path, "old.txt");
+    }
+}

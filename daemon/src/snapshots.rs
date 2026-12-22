@@ -120,8 +120,18 @@ pub fn is_valid_turn_id(id: &str) -> bool {
     is_valid_snapshot_id(id)
 }
 
+pub fn normalize_diff_text(input: &str) -> std::borrow::Cow<'_, str> {
+    if input.contains('\r') {
+        std::borrow::Cow::Owned(input.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    }
+}
+
 pub fn count_line_changes(before: &str, after: &str) -> (usize, usize) {
-    let diff = TextDiff::from_lines(before, after);
+    let before_norm = normalize_diff_text(before);
+    let after_norm = normalize_diff_text(after);
+    let diff = TextDiff::from_lines(before_norm.as_ref(), after_norm.as_ref());
     let mut added = 0usize;
     let mut removed = 0usize;
     for change in diff.iter_all_changes() {
@@ -140,7 +150,9 @@ pub fn compute_unified_diff(
     display_path: &str,
     max_chars: usize,
 ) -> (String, bool) {
-    let diff = TextDiff::from_lines(before, after);
+    let before_norm = normalize_diff_text(before);
+    let after_norm = normalize_diff_text(after);
+    let diff = TextDiff::from_lines(before_norm.as_ref(), after_norm.as_ref());
     let unified = diff
         .unified_diff()
         .context_radius(3)
@@ -1161,6 +1173,7 @@ mod tests {
             max_entries: 2,
             max_total_bytes: 1024 * 1024,
             max_file_bytes: 16,
+            ..SnapshotsConfig::default()
         };
 
         let file = work.path().join("small.txt");
@@ -1293,5 +1306,18 @@ mod tests {
             tagged.turn_summary.as_deref(),
             Some("已重构登录模块并补齐单元测试")
         );
+    }
+
+    #[test]
+    fn diff_and_counts_ignore_crlf_only_changes() {
+        let before = "a\r\nb\r\nc\r\n";
+        let after = "a\nb\nc\n";
+        assert_eq!(count_line_changes(before, after), (0, 0));
+        let (diff, truncated) = compute_unified_diff(before, after, "test.txt", 4096);
+        assert!(!truncated);
+        assert!(diff.is_empty());
+
+        let after_real = "a\nb_mod\nc\n";
+        assert_eq!(count_line_changes(before, after_real), (1, 1));
     }
 }

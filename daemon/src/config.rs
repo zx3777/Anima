@@ -127,6 +127,9 @@ pub struct SnapshotsConfig {
     pub max_entries: usize,
     pub max_total_bytes: usize,
     pub max_file_bytes: usize,
+    pub snapshot_exec_command: bool,
+    pub exec_snapshot_timeout_ms: u64,
+    pub exec_snapshot_max_files: usize,
 }
 
 impl Default for SnapshotsConfig {
@@ -136,6 +139,9 @@ impl Default for SnapshotsConfig {
             max_entries: 100,
             max_total_bytes: 50 * 1024 * 1024,
             max_file_bytes: 2 * 1024 * 1024,
+            snapshot_exec_command: true,
+            exec_snapshot_timeout_ms: 3_000,
+            exec_snapshot_max_files: 50,
         }
     }
 }

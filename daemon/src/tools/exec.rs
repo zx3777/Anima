@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use crate::git_snapshot::GitSnapshotSession;
 use crate::registry::ToolDefinition;
 use crate::tools::{ToolContext, ToolOutput};
 use crate::util::truncate_head_tail;
@@ -65,11 +66,15 @@ pub async fn exec_command(ctx: &ToolContext, args: Value) -> Result<ToolOutput> 
         )));
     }
 
-    let exec_cfg = ctx.config_snapshot().exec;
+    let cfg_snapshot = ctx.config_snapshot();
+    let exec_cfg = cfg_snapshot.exec;
+    let snap_cfg = cfg_snapshot.snapshots;
     let timeout_ms = params
         .timeout_ms
         .unwrap_or(exec_cfg.default_timeout_ms)
         .clamp(100, exec_cfg.max_timeout_ms);
+
+    let git_snap = GitSnapshotSession::prepare_before(ctx, &cwd, &check_line).await;
 
     let result = run_command_with_pgroup(
         &params.command,
@@ -81,6 +86,15 @@ pub async fn exec_command(ctx: &ToolContext, args: Value) -> Result<ToolOutput> 
         exec_cfg.max_output_bytes,
     )
     .await?;
+
+    let snap_outcome = match git_snap {
+        Some(session) => {
+            session
+                .capture_after_and_record(ctx, &snap_cfg, ctx.current_turn.as_ref())
+                .await
+        }
+        None => None,
+    };
 
     let mut summary = format!(
         "exit_code: {}{}\ncwd: {}\n",
@@ -108,6 +122,23 @@ pub async fn exec_command(ctx: &ToolContext, args: Value) -> Result<ToolOutput> 
         summary.push_str(&result.stderr);
         if !result.stderr.ends_with('\n') {
             summary.push('\n');
+        }
+    }
+
+    if let Some(outcome) = snap_outcome {
+        if let Some(note) = outcome.skipped_note {
+            summary.push('
+');
+            summary.push_str(&note);
+            summary.push('
+');
+        } else if outcome.recorded_count > 0 {
+            summary.push_str(&format!(
+                "
+[snapshots: {} file(s) recorded]
+",
+                outcome.recorded_count
+            ));
         }
     }
 

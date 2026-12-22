@@ -359,10 +359,22 @@ pub async fn write_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         None
     };
 
-    atomic_write(&resolved, params.content.as_bytes())
+    let keep_crlf = before
+        .as_deref()
+        .filter(|b| !crate::snapshots::is_binary_bytes(b))
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .is_some_and(|s| s.contains("\r\n"));
+    let content_to_write = if keep_crlf {
+        normalize_line_endings(&params.content, true)
+    } else {
+        params.content.clone()
+    };
+    let content_bytes = content_to_write.as_bytes();
+
+    atomic_write(&resolved, content_bytes)
         .with_context(|| format!("failed to write {}", resolved.display()))?;
 
-    let unchanged = before.as_deref() == Some(params.content.as_bytes());
+    let unchanged = before.as_deref() == Some(content_bytes);
     let snap = if unchanged {
         None
     } else {
@@ -372,7 +384,7 @@ pub async fn write_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
             "write_file",
             &resolved,
             before.as_deref(),
-            params.content.as_bytes(),
+            content_bytes,
             None,
             ctx.current_turn.as_ref(),
         )
@@ -381,14 +393,14 @@ pub async fn write_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
     let msg = match snap {
         Some(rec) if !rec.existed => format!(
             "Wrote {} bytes atomically to {} (created, +{} lines | snapshot: {})",
-            params.content.len(),
+            content_bytes.len(),
             resolved.display(),
             rec.added_lines,
             rec.id
         ),
         Some(rec) => format!(
             "Wrote {} bytes atomically to {} (+{}/-{} lines | snapshot: {})",
-            params.content.len(),
+            content_bytes.len(),
             resolved.display(),
             rec.added_lines,
             rec.removed_lines,
@@ -396,7 +408,7 @@ pub async fn write_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         ),
         None => format!(
             "Wrote {} bytes atomically to {}",
-            params.content.len(),
+            content_bytes.len(),
             resolved.display()
         ),
     };
@@ -649,7 +661,8 @@ fn apply_edit_operation(
             return Err("old_text must not be empty when provided".to_string());
         }
 
-        // Tier 1: exact match
+        // Tier 1: exact match (preserving the file's dominant line ending on replacement)
+        let file_uses_crlf = original.contains("\r\n");
         let exact_matches = original.match_indices(old_text).count();
         if exact_matches > 0 {
             if exact_matches > 1 && !spec.replace_all {
@@ -658,16 +671,16 @@ fn apply_edit_operation(
                     display_path.display()
                 ));
             }
+            let new_adapted = normalize_line_endings(spec.new_text, file_uses_crlf);
             let updated = if spec.replace_all {
-                original.replace(old_text, spec.new_text)
+                original.replace(old_text, &new_adapted)
             } else {
-                original.replacen(old_text, spec.new_text, 1)
+                original.replacen(old_text, &new_adapted, 1)
             };
             return Ok((updated, MatchMode::Exact));
         }
 
         // Tier 2: CRLF <-> LF normalized exact match
-        let file_uses_crlf = original.contains("\r\n");
         let old_adapted = normalize_line_endings(old_text, file_uses_crlf);
         if old_adapted != old_text {
             let crlf_matches = original.match_indices(&old_adapted).count();
@@ -778,7 +791,9 @@ pub async fn edit_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         Err(err) => return Ok(ToolOutput::err(err)),
     };
 
-    let diff = TextDiff::from_lines(&original, &updated);
+    let before_norm = crate::snapshots::normalize_diff_text(&original);
+    let after_norm = crate::snapshots::normalize_diff_text(&updated);
+    let diff = TextDiff::from_lines(before_norm.as_ref(), after_norm.as_ref());
     let unified = diff
         .unified_diff()
         .context_radius(3)
@@ -989,7 +1004,9 @@ pub async fn batch_edit(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
             continue;
         }
         let changed = stage.original != stage.current;
-        let diff = TextDiff::from_lines(&stage.original, &stage.current);
+        let before_norm = crate::snapshots::normalize_diff_text(&stage.original);
+        let after_norm = crate::snapshots::normalize_diff_text(&stage.current);
+        let diff = TextDiff::from_lines(before_norm.as_ref(), after_norm.as_ref());
         let unified = diff
             .unified_diff()
             .context_radius(3)
@@ -1440,5 +1457,20 @@ mod tests {
         };
         let err = apply_edit_operation(orig, Path::new("py.py"), &spec).unwrap_err();
         assert!(err.contains("not found"));
+    }
+
+    #[test]
+    fn exact_single_line_match_preserves_crlf_in_multiline_replacement() {
+        let orig = "a\r\nMARKER\r\nb\r\n";
+        let spec = EditSpec {
+            old_text: Some("MARKER"),
+            new_text: "line1\nline2",
+            replace_all: false,
+            start_line: None,
+            end_line: None,
+        };
+        let (updated, mode) = apply_edit_operation(orig, Path::new("t.txt"), &spec).unwrap();
+        assert_eq!(mode, MatchMode::Exact);
+        assert_eq!(updated, "a\r\nline1\r\nline2\r\nb\r\n");
     }
 }

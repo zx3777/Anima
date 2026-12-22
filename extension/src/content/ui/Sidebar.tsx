@@ -553,7 +553,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
           calls.map(q => q.call),
           async call => {
             const isMutating = SNAPSHOT_MUTATING_TOOLS.has(call.name);
-            if (isMutating && batchTurn.turn_round === undefined) {
+            const isExec = call.name === 'exec_command';
+            if ((isMutating || isExec) && batchTurn.turn_round === undefined) {
               batchTurn.turn_round = ++turnRoundRef.current;
             }
             const turnMeta =
@@ -566,12 +567,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
               arguments: call.arguments,
               ...(turnMeta ? { turn: turnMeta } : {}),
             });
+            const text = res?.ok ? String(res.text ?? '') : String(res?.error ?? 'Execution failed');
             const isError = !res?.ok || Boolean(res?.isError);
-            if (isMutating && !isError) {
+            if ((isMutating && !isError) || (isExec && /\[snapshots: \d+ file\(s\) recorded\]/.test(text))) {
               batchTurn.hasSnapshot = true;
             }
             return {
-              text: res?.ok ? String(res.text ?? '') : String(res?.error ?? 'Execution failed'),
+              text,
               isError,
             };
           },
