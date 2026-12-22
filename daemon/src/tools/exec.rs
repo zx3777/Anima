@@ -127,16 +127,12 @@ pub async fn exec_command(ctx: &ToolContext, args: Value) -> Result<ToolOutput> 
 
     if let Some(outcome) = snap_outcome {
         if let Some(note) = outcome.skipped_note {
-            summary.push('
-');
+            summary.push('\n');
             summary.push_str(&note);
-            summary.push('
-');
+            summary.push('\n');
         } else if outcome.recorded_count > 0 {
             summary.push_str(&format!(
-                "
-[snapshots: {} file(s) recorded]
-",
+                "\n[snapshots: {} file(s) recorded]\n",
                 outcome.recorded_count
             ));
         }
