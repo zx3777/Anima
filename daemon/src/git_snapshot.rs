@@ -400,7 +400,8 @@ fn prune_shadow_base_if_exceeds(shadow_base: &Path, max_total_bytes: u64, keep_d
         }
         let child_path = strip_windows_verbatim_prefix(&entry.path());
         let repo_lock = shadow_repo_lock(&child_path);
-        if let Ok(_guard) = repo_lock.try_lock() {
+        let lock_res = repo_lock.try_lock();
+        if lock_res.is_ok() {
             remove_dir_all_force(&child_path);
         }
     }
