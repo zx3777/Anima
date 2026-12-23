@@ -62,8 +62,8 @@ fn format_tool_entry(tool: &DetailedToolInfo) -> String {
         "upstream" => tool.upstream_name.as_deref().unwrap_or("upstream"),
         other => other,
     };
-    let schema = serde_json::to_string(&tool.definition.input_schema)
-        .unwrap_or_else(|_| "{}".to_string());
+    let schema =
+        serde_json::to_string(&tool.definition.input_schema).unwrap_or_else(|_| "{}".to_string());
     format!(
         "### {} [{}]\nDescription: {}\nSchema: {}\n",
         tool.definition.name, tag, tool.definition.description, schema
