@@ -160,7 +160,10 @@ pub fn build_router(state: GatewayState) -> Router {
         .route("/api/grants/{id}/deny", post(api_grant_deny_handler))
         .route("/api/audit", get(api_audit_handler))
         .route("/api/config", get(api_config_handler))
-        .route("/api/config/snapshots", post(api_config_snapshots_update_handler))
+        .route(
+            "/api/config/snapshots",
+            post(api_config_snapshots_update_handler),
+        )
         .route("/api/snapshots", get(api_snapshots_list_handler))
         .route("/api/snapshots/clear", post(api_snapshots_clear_handler))
         .route("/api/snapshots/{id}/diff", get(api_snapshot_diff_handler))
