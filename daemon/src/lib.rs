@@ -45,8 +45,9 @@ pub fn build_runtime(home: &Path, config: AnimaConfig, watch_tools: bool) -> Res
     std::fs::create_dir_all(&logs_dir)?;
     std::fs::create_dir_all(&snapshots_dir)?;
 
-    let sandbox = Arc::new(RwLock::new(PathSandbox::new(
+    let sandbox = Arc::new(RwLock::new(PathSandbox::with_read_only_roots(
         &config.security.allowed_roots,
+        &config.security.read_only_roots,
     )?));
     let command_guard = Arc::new(CommandGuard::new(
         &config.security.blocked_command_patterns,

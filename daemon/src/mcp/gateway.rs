@@ -527,7 +527,11 @@ async fn api_config_handler(
         .collect();
     Json(json!({
         "server": { "host": cfg.server.host, "port": cfg.server.port, "auth_enabled": !cfg.server.auth_token.is_empty() },
-        "security": { "allowed_roots": cfg.security.allowed_roots, "allow_permanent_delete": cfg.security.allow_permanent_delete },
+        "security": {
+            "allowed_roots": cfg.security.allowed_roots,
+            "read_only_roots": cfg.security.read_only_roots,
+            "allow_permanent_delete": cfg.security.allow_permanent_delete
+        },
         "snapshots": {
             "enabled": cfg.snapshots.enabled,
             "snapshot_exec_command": cfg.snapshots.snapshot_exec_command

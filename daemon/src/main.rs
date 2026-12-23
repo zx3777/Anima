@@ -465,10 +465,20 @@ async fn main() -> Result<()> {
                 }
             );
 
-            let sandbox = PathSandbox::new(&cfg.security.allowed_roots)?;
+            let sandbox = PathSandbox::with_read_only_roots(
+                &cfg.security.allowed_roots,
+                &cfg.security.read_only_roots,
+            )?;
             println!("  allowed_roots ({} valid):", sandbox.roots().len());
             for r in sandbox.roots() {
                 println!("    - {}", r.display());
+            }
+            let ro_roots = sandbox.read_only_roots();
+            if !ro_roots.is_empty() {
+                println!("  read_only_roots ({} valid):", ro_roots.len());
+                for r in ro_roots {
+                    println!("    - {}", r.display());
+                }
             }
 
             println!("  runtimes:");

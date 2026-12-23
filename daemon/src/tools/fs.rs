@@ -240,7 +240,7 @@ fn read_resolved_file(
 pub async fn read_file(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
     let params: ReadFileArgs =
         serde_json::from_value(args).context("invalid read_file arguments")?;
-    let resolved = ctx.resolve_existing(&params.path)?;
+    let resolved = ctx.resolve_for_read(&params.path)?;
     let max_output = ctx.config_snapshot().exec.max_output_bytes;
     let max_bytes = params.max_bytes.unwrap_or(max_output).max(64);
     match read_resolved_file(&resolved, params.start_line, params.end_line, max_bytes) {
@@ -293,7 +293,7 @@ pub async fn read_files(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
             .min(remaining_budget)
             .max(64);
 
-        let res = match ctx.resolve_existing(&item.path) {
+        let res = match ctx.resolve_for_read(&item.path) {
             Ok(resolved) => {
                 read_resolved_file(&resolved, item.start_line, item.end_line, per_file_limit)
             }
@@ -1113,7 +1113,7 @@ pub async fn list_dir(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         Some(p) => p,
         None => ctx.primary_root()?.to_string_lossy().to_string(),
     };
-    let resolved = ctx.resolve_existing(&target_raw)?;
+    let resolved = ctx.resolve_for_read(&target_raw)?;
     if !resolved.is_dir() {
         return Ok(ToolOutput::err(format!(
             "target is not a directory: {}",
@@ -1143,7 +1143,7 @@ pub async fn list_dir(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         let Ok(entry) = entry else { continue };
         let path = entry.path();
         if let Ok(canon) = fs::canonicalize(path) {
-            if !ctx.is_within_roots(&canon) {
+            if !ctx.is_within_readable_roots(&canon) {
                 continue;
             }
         }

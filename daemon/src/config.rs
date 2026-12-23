@@ -63,6 +63,7 @@ impl Default for ServerConfig {
 #[serde(default)]
 pub struct SecurityConfig {
     pub allowed_roots: Vec<String>,
+    pub read_only_roots: Vec<String>,
     pub allow_permanent_delete: bool,
     pub blocked_command_patterns: Vec<String>,
 }
@@ -71,6 +72,7 @@ impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
             allowed_roots: default_allowed_roots(),
+            read_only_roots: Vec::new(),
             allow_permanent_delete: false,
             blocked_command_patterns: default_blocked_command_patterns(),
         }

@@ -86,7 +86,7 @@ fn is_path_within_roots(roots: &[PathBuf], path: &Path) -> bool {
 
 fn is_path_within_sandbox(ctx: &ToolContext, path: &Path) -> bool {
     if let Ok(canon) = fs::canonicalize(path) {
-        return ctx.is_within_roots(&canon);
+        return ctx.is_within_readable_roots(&canon);
     }
     false
 }
@@ -358,8 +358,8 @@ pub async fn search_code(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         Some(p) => p,
         None => ctx.primary_root()?.to_string_lossy().to_string(),
     };
-    let root = ctx.resolve_existing(&target_raw)?;
-    let roots = ctx.roots_snapshot();
+    let root = ctx.resolve_for_read(&target_raw)?;
+    let roots = ctx.readable_roots_snapshot();
     let max_results = params.max_results.unwrap_or(100).clamp(1, 500);
     let context_lines = params.context_lines.unwrap_or(0).min(5);
     let default_limit = if root.is_file() {
@@ -451,7 +451,7 @@ pub async fn find_files(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         Some(p) => p,
         None => ctx.primary_root()?.to_string_lossy().to_string(),
     };
-    let root = ctx.resolve_existing(&target_raw)?;
+    let root = ctx.resolve_for_read(&target_raw)?;
     if !root.is_dir() {
         return Ok(ToolOutput::err(format!(
             "target is not a directory: {}",

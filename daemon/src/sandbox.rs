@@ -8,43 +8,61 @@ use crate::config::expand_tilde;
 #[derive(Debug, Clone)]
 pub struct PathSandbox {
     roots: Vec<PathBuf>,
+    read_only_roots: Vec<PathBuf>,
+}
+
+fn canonicalize_dir_list(raw_roots: &[String], label: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw in raw_roots {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let expanded = expand_tilde(Path::new(trimmed));
+        match fs::canonicalize(&expanded) {
+            Ok(canon) if canon.is_dir() => {
+                if !out.contains(&canon) {
+                    out.push(canon);
+                }
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    "{label} is not a directory, skipping: {}",
+                    expanded.display()
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "{label} does not exist or cannot be canonicalized ({}): {}",
+                    expanded.display(),
+                    err
+                );
+            }
+        }
+    }
+    out
 }
 
 impl PathSandbox {
     pub fn new(raw_roots: &[String]) -> Result<Self> {
-        let mut roots = Vec::new();
-        for raw in raw_roots {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let expanded = expand_tilde(Path::new(trimmed));
-            match fs::canonicalize(&expanded) {
-                Ok(canon) if canon.is_dir() => {
-                    if !roots.contains(&canon) {
-                        roots.push(canon);
-                    }
-                }
-                Ok(_) => {
-                    tracing::warn!(
-                        "allowed_root is not a directory, skipping: {}",
-                        expanded.display()
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "allowed_root does not exist or cannot be canonicalized ({}): {}",
-                        expanded.display(),
-                        err
-                    );
-                }
-            }
-        }
-        Ok(Self { roots })
+        Self::with_read_only_roots(raw_roots, &[])
+    }
+
+    pub fn with_read_only_roots(raw_roots: &[String], raw_ro_roots: &[String]) -> Result<Self> {
+        let roots = canonicalize_dir_list(raw_roots, "allowed_root");
+        let read_only_roots = canonicalize_dir_list(raw_ro_roots, "read_only_root");
+        Ok(Self {
+            roots,
+            read_only_roots,
+        })
     }
 
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
+    }
+
+    pub fn read_only_roots(&self) -> &[PathBuf] {
+        &self.read_only_roots
     }
 
     /// Validate, canonicalize, and hot-add a new allowed root directory at runtime.
@@ -101,6 +119,16 @@ impl PathSandbox {
         if self.roots.iter().any(|root| canonical.starts_with(root)) {
             return Ok(());
         }
+        if self
+            .read_only_roots
+            .iter()
+            .any(|root| canonical.starts_with(root))
+        {
+            bail!(
+                "path '{}' is inside read_only_roots and cannot be modified, deleted, or executed",
+                canonical.display()
+            );
+        }
         let roots_list = self
             .roots
             .iter()
@@ -114,8 +142,34 @@ impl PathSandbox {
         )
     }
 
+    fn verify_within_readable_roots(&self, canonical: &Path) -> Result<()> {
+        if self.roots.iter().any(|root| canonical.starts_with(root))
+            || self
+                .read_only_roots
+                .iter()
+                .any(|root| canonical.starts_with(root))
+        {
+            return Ok(());
+        }
+        self.verify_within_roots(canonical)
+    }
+
+    /// Resolve an existing path for read-only inspection (allows both `allowed_roots`
+    /// and `read_only_roots`).
+    pub fn resolve_for_read(&self, raw: &str) -> Result<PathBuf> {
+        let candidate = self.prepare_candidate(raw)?;
+        let canonical = fs::canonicalize(&candidate).with_context(|| {
+            format!(
+                "path does not exist or is inaccessible: {}",
+                candidate.display()
+            )
+        })?;
+        self.verify_within_readable_roots(&canonical)?;
+        Ok(canonical)
+    }
+
     /// Resolve an existing path (file or directory), following symlinks via `canonicalize`,
-    /// and verify it lies inside one of `allowed_roots`.
+    /// and verify it lies inside one of `allowed_roots` (writable roots only).
     pub fn resolve_existing(&self, raw: &str) -> Result<PathBuf> {
         let candidate = self.prepare_candidate(raw)?;
         let canonical = fs::canonicalize(&candidate).with_context(|| {
@@ -214,5 +268,42 @@ impl CommandGuard {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_roots_allow_read_and_block_write_or_exec() {
+        let id = uuid::Uuid::new_v4().simple();
+        let base = std::env::temp_dir().join(format!("anima_ro_test_{id}"));
+        let rw_dir = base.join("workspace");
+        let ro_dir = base.join("skills");
+        fs::create_dir_all(&rw_dir).unwrap();
+        fs::create_dir_all(&ro_dir).unwrap();
+        let rw_file = rw_dir.join("main.rs");
+        let ro_file = ro_dir.join("SKILL.md");
+        fs::write(&rw_file, "fn main() {}").unwrap();
+        fs::write(&ro_file, "# REA").unwrap();
+
+        let sb = PathSandbox::with_read_only_roots(
+            &[rw_dir.to_string_lossy().to_string()],
+            &[ro_dir.to_string_lossy().to_string()],
+        )
+        .unwrap();
+
+        assert!(sb.resolve_for_read(&ro_file.to_string_lossy()).is_ok());
+        assert!(sb.resolve_existing(&ro_file.to_string_lossy()).is_err());
+        assert!(sb.resolve_for_write(&ro_file.to_string_lossy()).is_err());
+        let new_ro = ro_dir.join("new.md");
+        assert!(sb.resolve_for_write(&new_ro.to_string_lossy()).is_err());
+
+        assert!(sb.resolve_for_read(&rw_file.to_string_lossy()).is_ok());
+        assert!(sb.resolve_existing(&rw_file.to_string_lossy()).is_ok());
+        assert!(sb.resolve_for_write(&rw_file.to_string_lossy()).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -57,6 +57,11 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
+    pub fn resolve_for_read(&self, raw: &str) -> anyhow::Result<PathBuf> {
+        let guard = self.sandbox.read().unwrap();
+        guard.resolve_for_read(raw)
+    }
+
     pub fn resolve_existing(&self, raw: &str) -> anyhow::Result<PathBuf> {
         let guard = self.sandbox.read().unwrap();
         guard.resolve_existing(raw)
@@ -82,9 +87,25 @@ impl ToolContext {
         guard.roots().iter().any(|r| canonical.starts_with(r))
     }
 
+    pub fn is_within_readable_roots(&self, canonical: &std::path::Path) -> bool {
+        let guard = self.sandbox.read().unwrap();
+        guard.roots().iter().any(|r| canonical.starts_with(r))
+            || guard
+                .read_only_roots()
+                .iter()
+                .any(|r| canonical.starts_with(r))
+    }
+
     pub fn roots_snapshot(&self) -> Vec<PathBuf> {
         let guard = self.sandbox.read().unwrap();
         guard.roots().to_vec()
+    }
+
+    pub fn readable_roots_snapshot(&self) -> Vec<PathBuf> {
+        let guard = self.sandbox.read().unwrap();
+        let mut out = guard.roots().to_vec();
+        out.extend_from_slice(guard.read_only_roots());
+        out
     }
 
     pub fn config_snapshot(&self) -> AnimaConfig {
