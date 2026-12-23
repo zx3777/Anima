@@ -264,7 +264,13 @@ export type RuntimeRequest =
   | { type: 'ANIMA_RESTORE_SNAPSHOT'; id: string }
   | { type: 'ANIMA_RESTORE_TURN'; turnId: string }
   | { type: 'ANIMA_SET_TURN_SUMMARY'; turnId: string; summary: string }
-  | { type: 'ANIMA_CLEAR_SNAPSHOTS' };
+  | { type: 'ANIMA_CLEAR_SNAPSHOTS' }
+  | { type: 'ANIMA_GET_SNAPSHOT_CONFIG' }
+  | {
+      type: 'ANIMA_UPDATE_SNAPSHOT_CONFIG';
+      enabled?: boolean;
+      snapshot_exec_command?: boolean;
+    };
 
 export type RuntimeBroadcast =
   | { type: 'ANIMA_STATE_UPDATED'; snapshot: DaemonSnapshot }

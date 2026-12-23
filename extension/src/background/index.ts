@@ -511,6 +511,54 @@ async function handleMessage(msg: RuntimeRequest): Promise<unknown> {
       }
       return { ok: true, cleared: data.cleared ?? 0 };
     }
+
+    case 'ANIMA_GET_SNAPSHOT_CONFIG': {
+      const res = await daemonFetch('/api/config');
+      if (!res.ok) {
+        return { ok: false, error: `Config HTTP ${res.status}` };
+      }
+      const data = (await res.json()) as {
+        snapshots?: { enabled?: boolean; snapshot_exec_command?: boolean };
+      };
+      return {
+        ok: true,
+        snapshots: {
+          enabled: data.snapshots?.enabled ?? true,
+          snapshot_exec_command: data.snapshots?.snapshot_exec_command ?? true,
+        },
+      };
+    }
+
+    case 'ANIMA_UPDATE_SNAPSHOT_CONFIG': {
+      const res = await daemonFetch('/api/config/snapshots', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: msg.enabled,
+          snapshot_exec_command: msg.snapshot_exec_command,
+        }),
+      });
+      let data: {
+        ok?: boolean;
+        snapshots?: { enabled?: boolean; snapshot_exec_command?: boolean };
+        error?: string;
+      } = {};
+      try {
+        data = (await res.json()) as typeof data;
+      } catch {
+        // Non-JSON error response (e.g. 401/403 plain text)
+      }
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error ?? `Update snapshot config HTTP ${res.status}` };
+      }
+      return {
+        ok: true,
+        snapshots: {
+          enabled: data.snapshots?.enabled ?? true,
+          snapshot_exec_command: data.snapshots?.snapshot_exec_command ?? true,
+        },
+      };
+    }
   }
 }
 

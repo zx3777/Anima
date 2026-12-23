@@ -136,6 +136,7 @@ pub struct SnapshotsConfig {
     pub exec_snapshot_reuse_index: bool,
     pub exec_snapshot_cold_timeout_ms: u64,
     pub exec_snapshot_respect_autocrlf: bool,
+    pub exec_shadow_excludes: Vec<String>,
 }
 
 impl Default for SnapshotsConfig {
@@ -154,8 +155,61 @@ impl Default for SnapshotsConfig {
             exec_snapshot_reuse_index: true,
             exec_snapshot_cold_timeout_ms: 15_000,
             exec_snapshot_respect_autocrlf: true,
+            exec_shadow_excludes: default_exec_shadow_excludes(),
         }
     }
+}
+
+pub fn default_exec_shadow_excludes() -> Vec<String> {
+    [
+        ".git/",
+        "node_modules/",
+        ".venv/",
+        "venv/",
+        "__pycache__/",
+        "target/",
+        "dist/",
+        "build/",
+        ".next/",
+        ".nuxt/",
+        ".cache/",
+        ".idea/",
+        ".DS_Store",
+        "*.exe",
+        "*.dll",
+        "*.so",
+        "*.dylib",
+        "*.pdb",
+        "*.o",
+        "*.a",
+        "*.zip",
+        "*.tar",
+        "*.gz",
+        "*.7z",
+        "*.rar",
+        "*.mp4",
+        "*.mkv",
+        "*.mov",
+        "*.avi",
+        "*.mp3",
+        "*.wav",
+        "*.png",
+        "*.jpg",
+        "*.jpeg",
+        "*.gif",
+        "*.webp",
+        "*.ico",
+        "*.pdf",
+        "*.bin",
+        "*.onnx",
+        "*.pt",
+        "*.safetensors",
+        "*.sqlite",
+        "*.db",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
 }
 
 pub fn default_allowed_roots() -> Vec<String> {

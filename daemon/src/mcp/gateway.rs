@@ -160,6 +160,7 @@ pub fn build_router(state: GatewayState) -> Router {
         .route("/api/grants/{id}/deny", post(api_grant_deny_handler))
         .route("/api/audit", get(api_audit_handler))
         .route("/api/config", get(api_config_handler))
+        .route("/api/config/snapshots", post(api_config_snapshots_update_handler))
         .route("/api/snapshots", get(api_snapshots_list_handler))
         .route("/api/snapshots/clear", post(api_snapshots_clear_handler))
         .route("/api/snapshots/{id}/diff", get(api_snapshot_diff_handler))
@@ -524,7 +525,59 @@ async fn api_config_handler(
     Json(json!({
         "server": { "host": cfg.server.host, "port": cfg.server.port, "auth_enabled": !cfg.server.auth_token.is_empty() },
         "security": { "allowed_roots": cfg.security.allowed_roots, "allow_permanent_delete": cfg.security.allow_permanent_delete },
+        "snapshots": {
+            "enabled": cfg.snapshots.enabled,
+            "snapshot_exec_command": cfg.snapshots.snapshot_exec_command
+        },
         "upstreams": upstreams
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateSnapshotsConfigBody {
+    enabled: Option<bool>,
+    snapshot_exec_command: Option<bool>,
+}
+
+async fn api_config_snapshots_update_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Query(query): Query<AuthQuery>,
+    Json(body): Json<UpdateSnapshotsConfigBody>,
+) -> Response {
+    if let Err((code, msg)) = check_security(&state, &headers, query.token.as_deref()) {
+        return (code, msg).into_response();
+    }
+    let cfg_path = crate::config::config_file_path(&state.ctx.home_dir);
+    let mut disk_cfg = crate::config::load_from_file(&cfg_path)
+        .unwrap_or_else(|_| state.config.read().unwrap().clone());
+    if let Some(v) = body.enabled {
+        disk_cfg.snapshots.enabled = v;
+    }
+    if let Some(v) = body.snapshot_exec_command {
+        disk_cfg.snapshots.snapshot_exec_command = v;
+    }
+    if let Err(err) = crate::config::save_config(&state.ctx.home_dir, &disk_cfg) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response();
+    }
+    let enabled = disk_cfg.snapshots.enabled;
+    let snapshot_exec_command = disk_cfg.snapshots.snapshot_exec_command;
+    {
+        let mut live = state.config.write().unwrap();
+        live.snapshots.enabled = enabled;
+        live.snapshots.snapshot_exec_command = snapshot_exec_command;
+    }
+    Json(json!({
+        "ok": true,
+        "snapshots": {
+            "enabled": enabled,
+            "snapshot_exec_command": snapshot_exec_command
+        }
     }))
     .into_response()
 }

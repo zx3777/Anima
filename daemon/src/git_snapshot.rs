@@ -10,53 +10,6 @@ use crate::config::SnapshotsConfig;
 use crate::snapshots::SnapshotTurn;
 use crate::tools::ToolContext;
 
-const DEFAULT_SHADOW_EXCLUDE: &str = "\
-.git/
-node_modules/
-.venv/
-venv/
-__pycache__/
-target/
-dist/
-build/
-.next/
-.nuxt/
-.cache/
-.idea/
-.DS_Store
-*.exe
-*.dll
-*.so
-*.dylib
-*.pdb
-*.o
-*.a
-*.zip
-*.tar
-*.gz
-*.7z
-*.rar
-*.mp4
-*.mkv
-*.mov
-*.avi
-*.mp3
-*.wav
-*.png
-*.jpg
-*.jpeg
-*.gif
-*.webp
-*.ico
-*.pdf
-*.bin
-*.onnx
-*.pt
-*.safetensors
-*.sqlite
-*.db
-";
-
 const REAL_REPO_SHADOW_EXCLUDE: &str = ".git/\n";
 const NESTED_GIT_MAX_REPOS: usize = 8;
 const NESTED_GIT_WALK_BUDGET: usize = 2_048;
@@ -447,12 +400,29 @@ async fn run_git_bytes(
         .and_then(|r| r.ok())
 }
 
+fn build_shadow_exclude_content(has_real_git: bool, excludes: &[String]) -> String {
+    if has_real_git {
+        return REAL_REPO_SHADOW_EXCLUDE.to_string();
+    }
+    let mut out = String::from(".git/\n");
+    for item in excludes {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed == ".git/" || trimmed == ".git" {
+            continue;
+        }
+        out.push_str(trimmed);
+        out.push('\n');
+    }
+    out
+}
+
 async fn ensure_shadow_repo(
     shadow_dir: &Path,
     has_real_git: bool,
     timeout: Duration,
     max_object_bytes: u64,
     max_walk_entries: usize,
+    excludes: &[String],
 ) -> Option<bool> {
     let repo_lock = shadow_repo_lock(shadow_dir);
     let _lock = repo_lock.lock().await;
@@ -488,11 +458,7 @@ async fn ensure_shadow_repo(
 
     let info_dir = shadow_dir.join("info");
     let _ = fs::create_dir_all(&info_dir);
-    let exclude_content = if has_real_git {
-        REAL_REPO_SHADOW_EXCLUDE
-    } else {
-        DEFAULT_SHADOW_EXCLUDE
-    };
+    let exclude_content = build_shadow_exclude_content(has_real_git, excludes);
     let _ = fs::write(info_dir.join("exclude"), exclude_content);
     Some(created_fresh)
 }
@@ -742,6 +708,7 @@ impl GitSnapshotSession {
                 cold_timeout,
                 max_object_bytes,
                 max_walk_entries,
+                &snap_cfg.exec_shadow_excludes,
             )
             .await
             else {

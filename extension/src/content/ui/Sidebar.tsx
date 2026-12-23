@@ -223,6 +223,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
   const [fileSnapshots, setFileSnapshots] = useState<SnapshotRecord[]>([]);
   const [snapFilter, setSnapFilter] = useState('');
   const [snapLoading, setSnapLoading] = useState(false);
+  const [daemonSnapCfg, setDaemonSnapCfg] = useState<{
+    enabled: boolean;
+    snapshot_exec_command: boolean;
+  } | null>(null);
+  const [savingSnapCfg, setSavingSnapCfg] = useState(false);
   const [expandedSnapId, setExpandedSnapId] = useState<string | null>(null);
   const [snapDiffMode, setSnapDiffMode] = useState<'change' | 'current'>('change');
   const [snapDiffWrap, setSnapDiffWrap] = useState(true);
@@ -569,7 +574,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
             });
             const text = res?.ok ? String(res.text ?? '') : String(res?.error ?? 'Execution failed');
             const isError = !res?.ok || Boolean(res?.isError);
-            if ((isMutating && !isError) || (isExec && /\[snapshots: \d+ file\(s\) recorded\]/.test(text))) {
+            const recordedFileSnap =
+              isMutating && !isError && /(?:\[snapshot:|\|\s*snapshot:)\s*[^\s\])]+/.test(text);
+            const recordedExecSnap =
+              isExec && /\[snapshots: \d+ file\(s\) recorded\]/.test(text);
+            if (recordedFileSnap || recordedExecSnap) {
               batchTurn.hasSnapshot = true;
             }
             return {
@@ -1476,6 +1485,54 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
       void handleLoadSnapshots();
     }
   }, [tab, snapshot.status, records.length, handleLoadSnapshots]);
+
+  const handleLoadDaemonSnapCfg = useCallback(async () => {
+    if (!isActive()) return;
+    try {
+      const res = await sendRuntime({ type: 'ANIMA_GET_SNAPSHOT_CONFIG' });
+      if (!isActive()) return;
+      if (res?.ok && res.snapshots) {
+        setDaemonSnapCfg({
+          enabled: Boolean(res.snapshots.enabled),
+          snapshot_exec_command: Boolean(res.snapshots.snapshot_exec_command),
+        });
+      }
+    } catch {
+      // Ignore transient daemon disconnect
+    }
+  }, [isActive]);
+
+  const handleUpdateDaemonSnapCfg = async (patch: {
+    enabled?: boolean;
+    snapshot_exec_command?: boolean;
+  }) => {
+    if (!isActive() || savingSnapCfg) return;
+    setSavingSnapCfg(true);
+    try {
+      const res = await sendRuntime({
+        type: 'ANIMA_UPDATE_SNAPSHOT_CONFIG',
+        ...patch,
+      });
+      if (!isActive()) return;
+      if (res?.ok && res.snapshots) {
+        setDaemonSnapCfg({
+          enabled: Boolean(res.snapshots.enabled),
+          snapshot_exec_command: Boolean(res.snapshots.snapshot_exec_command),
+        });
+        showToast(t('toastSnapshotConfigSaved'));
+      } else {
+        showToast(t('toastSnapshotConfigFailed', { error: res?.error ?? 'unknown error' }));
+      }
+    } finally {
+      if (isActive()) setSavingSnapCfg(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === 'settings' && snapshot.status === 'connected') {
+      void handleLoadDaemonSnapCfg();
+    }
+  }, [tab, snapshot.status, handleLoadDaemonSnapCfg]);
 
 
   const handleInsertInstructions = async () => {
@@ -2671,6 +2728,41 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
                   }
                 />
               </label>
+            )}
+
+            {snapshot.status === 'connected' && daemonSnapCfg ? (
+              <>
+                <label className="anima-toggle">
+                  <span>{t('snapshotsEnabledToggle')}</span>
+                  <input
+                    type="checkbox"
+                    disabled={savingSnapCfg}
+                    checked={daemonSnapCfg.enabled}
+                    onChange={e =>
+                      void handleUpdateDaemonSnapCfg({ enabled: e.target.checked })
+                    }
+                  />
+                </label>
+                {daemonSnapCfg.enabled && (
+                  <label className="anima-toggle">
+                    <span>{t('execSnapshotsToggle')}</span>
+                    <input
+                      type="checkbox"
+                      disabled={savingSnapCfg}
+                      checked={daemonSnapCfg.snapshot_exec_command}
+                      onChange={e =>
+                        void handleUpdateDaemonSnapCfg({
+                          snapshot_exec_command: e.target.checked,
+                        })
+                      }
+                    />
+                  </label>
+                )}
+              </>
+            ) : (
+              <div style={{ fontSize: 11, opacity: 0.7 }}>
+                {t('snapshotsConfigDisconnected')}
+              </div>
             )}
 
             <label style={{ fontSize: 12 }}>
