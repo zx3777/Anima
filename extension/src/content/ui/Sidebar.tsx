@@ -1548,7 +1548,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
             type: 'ANIMA_ROUTE_TOOLS',
             query: draft,
             topK: settings.bm25TopK,
-            alwaysInclude: ['read_file', 'edit_file', 'propose_capability'],
+            alwaysInclude: ['read_file', 'edit_file', 'propose_capability', 'search_tools'],
           });
           if (res?.ok && Array.isArray(res.tools)) {
             const routedList = (res.tools as AnimaTool[]).filter(t => enabledTools.has(t.name));
@@ -1568,6 +1568,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
       targetTools,
       routedQuery,
       settingsRef.current.customInstructions,
+      { deferLargeUpstreams: settings.deferLargeUpstreams && !routedQuery },
     );
     const ok = await adapter.insertText(instructions);
     if (ok) {
@@ -2703,6 +2704,15 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
                 />
               </label>
             )}
+
+            <label className="anima-toggle">
+              <span>{t('deferLargeUpstreams')}</span>
+              <input
+                type="checkbox"
+                checked={settings.deferLargeUpstreams}
+                onChange={e => persistSettings({ deferLargeUpstreams: e.target.checked })}
+              />
+            </label>
 
             <label className="anima-toggle">
               <span>{t('bm25Routing')}</span>

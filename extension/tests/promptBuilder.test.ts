@@ -72,3 +72,29 @@ test('appends custom rules on initial insert and periodic reminder every N round
   const disabled = appendPeriodicReminder('<anima_result/>', '# Rule 1', 0, 3);
   assert.equal(disabled.reminded, false);
 });
+
+test('defers large upstream MCP servers while keeping builtin and small upstreams inline', () => {
+  const tools: AnimaTool[] = [
+    { name: 'read_file', description: 'Read file', origin: 'builtin', inputSchema: { type: 'object' } },
+    { name: 'search_tools', description: 'Search tools', origin: 'builtin', inputSchema: { type: 'object' } },
+    { name: 'mini.ping', description: 'Ping', origin: 'upstream', upstream_name: 'mini', inputSchema: { type: 'object' } },
+  ];
+  for (let i = 0; i < 20; i += 1) {
+    tools.push({
+      name: `rea.tool_${i}`,
+      description: `REA tool ${i}`,
+      origin: 'upstream',
+      upstream_name: 'rea',
+      inputSchema: { type: 'object' },
+    });
+  }
+
+  const text = buildAnimaInstructions(tools, undefined, undefined, { deferLargeUpstreams: true });
+  assert.match(text, /Available tools \(3\):/);
+  assert.match(text, /read_file\(\)/);
+  assert.match(text, /search_tools\(\)/);
+  assert.match(text, /mini\.ping\(\)/);
+  assert.doesNotMatch(text, /rea\.tool_0\(\)/);
+  assert.match(text, /Deferred upstream MCP servers/);
+  assert.match(text, /- rea \(20 tools\): call search_tools/);
+});

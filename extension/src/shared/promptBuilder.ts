@@ -59,10 +59,18 @@ export function appendPeriodicReminder(
   return { text: `${payloadText}${sep}${reminder}`, reminded: true };
 }
 
+export const DEFER_UPSTREAM_THRESHOLD = 15;
+
+export interface BuildInstructionsOptions {
+  deferLargeUpstreams?: boolean;
+  deferThreshold?: number;
+}
+
 export function buildAnimaInstructions(
   tools: AnimaTool[],
   routedQuery?: string,
   customInstructions?: string,
+  options?: BuildInstructionsOptions,
 ): string {
   const header = [
     '[Anima Local MCP Tools]',
@@ -75,13 +83,53 @@ export function buildAnimaInstructions(
     'Wait for <anima_result> before claiming tool outputs. Never fabricate tool results.',
   ];
 
-  if (routedQuery) {
-    header.push(`(Showing top ${tools.length} BM25-routed tools for current prompt.)`);
+  const hasSearchTools = tools.some(t => t.name === 'search_tools');
+  const deferLarge = Boolean(options?.deferLargeUpstreams) && hasSearchTools;
+  const threshold = options?.deferThreshold ?? DEFER_UPSTREAM_THRESHOLD;
+
+  const upstreamCounts = new Map<string, number>();
+  if (deferLarge) {
+    for (const tool of tools) {
+      if (tool.origin === 'upstream') {
+        const up = tool.upstream_name ?? 'upstream';
+        upstreamCounts.set(up, (upstreamCounts.get(up) ?? 0) + 1);
+      }
+    }
   }
 
-  header.push('', `Available tools (${tools.length}):`);
+  const deferredUpstreams = new Map<string, number>();
+  const inlineTools: AnimaTool[] = [];
   for (const tool of tools) {
+    if (deferLarge && tool.origin === 'upstream') {
+      const up = tool.upstream_name ?? 'upstream';
+      const count = upstreamCounts.get(up) ?? 0;
+      if (count > threshold) {
+        deferredUpstreams.set(up, count);
+        continue;
+      }
+    }
+    inlineTools.push(tool);
+  }
+
+  if (routedQuery) {
+    header.push(`(Showing top ${inlineTools.length} BM25-routed tools for current prompt.)`);
+  }
+
+  header.push('', `Available tools (${inlineTools.length}):`);
+  for (const tool of inlineTools) {
     header.push(formatCompactSignature(tool));
+  }
+
+  if (deferredUpstreams.size > 0) {
+    header.push(
+      '',
+      'Deferred upstream MCP servers (call search_tools to inspect full JSON schemas before calling):',
+    );
+    for (const [up, count] of deferredUpstreams) {
+      header.push(
+        `- ${up} (${count} tools): call search_tools with {"upstream": "${up}", "query": "..."} or {"names": ["${up}.<tool>", ...]}`,
+      );
+    }
   }
 
   const customBlock = formatCustomRulesBlock(customInstructions);

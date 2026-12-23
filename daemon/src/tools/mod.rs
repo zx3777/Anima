@@ -1,4 +1,5 @@
 pub mod capability;
+pub mod discovery;
 pub mod exec;
 pub mod forge;
 pub mod fs;
@@ -105,6 +106,7 @@ pub fn builtin_definitions() -> Vec<ToolDefinition> {
     defs.extend(forge::definitions());
     defs.extend(capability::definitions());
     defs.extend(snapshots::definitions());
+    defs.extend(discovery::definitions());
     defs
 }
 
@@ -146,6 +148,7 @@ pub async fn dispatch_tool_call(
             "list_snapshots" => snapshots::list_snapshots(ctx, arguments).await,
             "diff_snapshot" => snapshots::diff_snapshot(ctx, arguments).await,
             "restore_snapshot" => snapshots::restore_snapshot(ctx, arguments).await,
+            "search_tools" => discovery::search_tools(ctx, arguments).await,
             _ => anyhow::bail!("unhandled built-in tool: {name}"),
         },
         ToolLookup::Dynamic(tool) => forge::execute_dynamic_tool(ctx, &tool, arguments).await,

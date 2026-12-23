@@ -57,6 +57,10 @@ export function migrateBridgeSettings(raw: unknown): BridgeSettings {
       merged.highRiskCountdownMs,
       DEFAULT_BRIDGE_SETTINGS.highRiskCountdownMs,
     ),
+    deferLargeUpstreams:
+      typeof merged.deferLargeUpstreams === 'boolean'
+        ? merged.deferLargeUpstreams
+        : DEFAULT_BRIDGE_SETTINGS.deferLargeUpstreams,
     readOnlyInstant:
       typeof merged.readOnlyInstant === 'boolean'
         ? merged.readOnlyInstant

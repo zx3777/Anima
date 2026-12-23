@@ -55,6 +55,7 @@ export interface BridgeSettings {
   readOnlyInstant: boolean;
   bm25Routing: boolean;
   bm25TopK: number;
+  deferLargeUpstreams: boolean;
   autoAttachLargeResults: boolean;
   largeResultThreshold: number;
   showInlineChip: boolean;
@@ -87,6 +88,7 @@ export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
   readOnlyInstant: true,
   bm25Routing: false,
   bm25TopK: 15,
+  deferLargeUpstreams: true,
   autoAttachLargeResults: true,
   largeResultThreshold: 12000,
   showInlineChip: true,

@@ -13,6 +13,7 @@ export const READ_ONLY_TOOLS = new Set([
   'list_forged_tools',
   'list_snapshots',
   'diff_snapshot',
+  'search_tools',
 ]);
 
 export type ApprovalTier = 'instant' | 'countdown' | 'manual';
