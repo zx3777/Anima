@@ -1,7 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
@@ -17,6 +19,15 @@ const NESTED_GIT_WALK_BUDGET: usize = 2_048;
 type ShadowLockMap = std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>;
 
 static SHADOW_REPO_LOCKS: std::sync::OnceLock<ShadowLockMap> = std::sync::OnceLock::new();
+static SHADOW_GLOBAL_PRUNE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct AtomicFlagGuard(&'static AtomicBool);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 fn shadow_repo_lock(shadow_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
     let map_lock = SHADOW_REPO_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
@@ -330,6 +341,71 @@ fn dir_size_exceeds(root: &Path, max_bytes: u64, max_entries: usize) -> bool {
     false
 }
 
+#[allow(clippy::permissions_set_readonly_false)]
+fn remove_dir_all_force(dir: &Path) {
+    if fs::remove_dir_all(dir).is_ok() {
+        return;
+    }
+    for entry in walkdir::WalkDir::new(dir).into_iter().flatten() {
+        if let Ok(meta) = entry.metadata() {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(entry.path(), perms);
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn total_dir_bytes_exceeds(root: &Path, max_bytes: u64) -> bool {
+    let mut total: u64 = 0;
+    for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
+        if entry.file_type().is_file() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            total = total.saturating_add(meta.len());
+            if total > max_bytes {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn prune_shadow_base_if_exceeds(shadow_base: &Path, max_total_bytes: u64, keep_dirs: &[PathBuf]) {
+    if max_total_bytes == 0 || !shadow_base.is_dir() {
+        return;
+    }
+    if !total_dir_bytes_exceeds(shadow_base, max_total_bytes) {
+        return;
+    }
+    let keep_names: HashSet<OsString> = keep_dirs
+        .iter()
+        .filter_map(|p| p.file_name().map(OsString::from))
+        .collect();
+    let Ok(entries) = fs::read_dir(shadow_base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        if keep_names.contains(&entry.file_name()) {
+            continue;
+        }
+        let child_path = strip_windows_verbatim_prefix(&entry.path());
+        let repo_lock = shadow_repo_lock(&child_path);
+        if let Ok(_guard) = repo_lock.try_lock() {
+            remove_dir_all_force(&child_path);
+        }
+    }
+}
+
 async fn run_git_bytes(
     git_dir: &Path,
     work_tree: Option<&Path>,
@@ -429,7 +505,7 @@ async fn ensure_shadow_repo(
     let objects_dir = shadow_dir.join("objects");
     let mut created_fresh = false;
     if objects_dir.is_dir() && dir_size_exceeds(&objects_dir, max_object_bytes, max_walk_entries) {
-        let _ = fs::remove_dir_all(shadow_dir);
+        remove_dir_all_force(shadow_dir);
     }
 
     if !shadow_dir.join("HEAD").is_file() {
@@ -692,6 +768,12 @@ impl GitSnapshotSession {
         let reuse_index = snap_cfg.exec_snapshot_reuse_index;
         let respect_autocrlf = snap_cfg.exec_snapshot_respect_autocrlf;
 
+        let total_max_bytes = if snap_cfg.exec_shadow_total_max_bytes == 0 {
+            0
+        } else {
+            snap_cfg.exec_shadow_total_max_bytes.max(1024 * 1024)
+        };
+        let mut any_created_fresh = false;
         let mut repos = Vec::with_capacity(targets.len());
         for (work_tree_raw, real_git_objects_raw) in targets {
             let work_tree_git = strip_windows_verbatim_prefix(&work_tree_raw);
@@ -714,6 +796,8 @@ impl GitSnapshotSession {
             else {
                 continue;
             };
+
+            any_created_fresh |= created_fresh;
 
             let Some(before_tree) = capture_tree_oid(
                 &shadow_dir_git,
@@ -744,6 +828,20 @@ impl GitSnapshotSession {
 
         if repos.is_empty() {
             return None;
+        }
+
+        if any_created_fresh
+            && total_max_bytes > 0
+            && SHADOW_GLOBAL_PRUNE_RUNNING
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            let shadow_base_git = strip_windows_verbatim_prefix(&shadow_base);
+            let keep: Vec<PathBuf> = repos.iter().map(|r| r.shadow_dir_git.clone()).collect();
+            tokio::task::spawn_blocking(move || {
+                let _flag_guard = AtomicFlagGuard(&SHADOW_GLOBAL_PRUNE_RUNNING);
+                prune_shadow_base_if_exceeds(&shadow_base_git, total_max_bytes, &keep);
+            });
         }
 
         Some(Self {
@@ -985,5 +1083,43 @@ mod tests {
         assert_eq!(entries[1].rel_path, "src/main.rs");
         assert_eq!(entries[2].kind, GitChangeKind::Deleted);
         assert_eq!(entries[2].rel_path, "old.txt");
+    }
+
+    #[test]
+    fn prune_shadow_base_clears_old_repos_and_keeps_active() {
+        let id = uuid::Uuid::new_v4().simple();
+        let base = std::env::temp_dir().join(format!("anima_shadow_cap_{id}"));
+        let old_a = base.join("old_a");
+        let old_b = base.join("old_b");
+        let fresh = base.join("fresh");
+        fs::create_dir_all(&old_a).unwrap();
+        fs::create_dir_all(&old_b).unwrap();
+        fs::create_dir_all(&fresh).unwrap();
+        let old_a_file = old_a.join("data.bin");
+        fs::write(&old_a_file, vec![1u8; 200]).unwrap();
+        let mut ro = fs::metadata(&old_a_file).unwrap().permissions();
+        ro.set_readonly(true);
+        let _ = fs::set_permissions(&old_a_file, ro);
+        fs::write(old_b.join("data.bin"), vec![2u8; 200]).unwrap();
+        fs::write(fresh.join("data.bin"), vec![3u8; 200]).unwrap();
+
+        // Zero cap disables pruning.
+        prune_shadow_base_if_exceeds(&base, 0, std::slice::from_ref(&fresh));
+        assert!(old_a.is_dir() && old_b.is_dir() && fresh.is_dir());
+
+        // Under cap (600 <= 1000) keeps everything.
+        prune_shadow_base_if_exceeds(&base, 1000, std::slice::from_ref(&fresh));
+        assert!(old_a.is_dir() && old_b.is_dir() && fresh.is_dir());
+
+        // Over cap (600 > 500) removes unlocked old repos, keeps fresh and locked old_b.
+        let old_b_lock = shadow_repo_lock(&strip_windows_verbatim_prefix(&old_b));
+        let _locked = old_b_lock.try_lock().unwrap();
+        prune_shadow_base_if_exceeds(&base, 500, std::slice::from_ref(&fresh));
+        assert!(!old_a.exists());
+        assert!(old_b.is_dir());
+        assert!(fresh.is_dir());
+
+        drop(_locked);
+        remove_dir_all_force(&base);
     }
 }
