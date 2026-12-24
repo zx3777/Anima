@@ -302,7 +302,7 @@ export type RuntimeRequest =
   | { type: 'ANIMA_SET_TURN_SUMMARY'; turnId: string; summary: string }
   | { type: 'ANIMA_CLEAR_SNAPSHOTS' }
   | { type: 'ANIMA_GET_SNAPSHOT_CONFIG' }
-  | { type: 'ANIMA_GET_PROJECT_CONTEXT'; files?: string[] }
+  | { type: 'ANIMA_GET_PROJECT_CONTEXT'; files?: string[]; sessionId?: string }
   | {
       type: 'ANIMA_UPDATE_SNAPSHOT_CONFIG';
       enabled?: boolean;

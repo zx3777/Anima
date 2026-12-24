@@ -546,6 +546,7 @@ async fn api_config_handler(
 struct ProjectContextQuery {
     token: Option<String>,
     files: Option<String>,
+    session_id: Option<String>,
 }
 
 async fn api_project_context_handler(
@@ -565,7 +566,11 @@ async fn api_project_context_handler(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect();
-    let payload = crate::tools::session::collect_project_context(&state.ctx, &requested);
+    let payload = crate::tools::session::collect_project_context(
+        &state.ctx,
+        &requested,
+        query.session_id.as_deref(),
+    );
     Json(json!({
         "ok": true,
         "root": payload.root,

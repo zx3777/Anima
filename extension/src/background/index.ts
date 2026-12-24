@@ -513,8 +513,14 @@ async function handleMessage(msg: RuntimeRequest): Promise<unknown> {
     }
 
     case 'ANIMA_GET_PROJECT_CONTEXT': {
-      const files = Array.isArray(msg.files) ? msg.files.join(',') : '';
-      const qs = files ? `?files=${encodeURIComponent(files)}` : '';
+      const params = new URLSearchParams();
+      if (Array.isArray(msg.files) && msg.files.length > 0) {
+        params.set('files', msg.files.join(','));
+      }
+      if (typeof msg.sessionId === 'string' && msg.sessionId.trim()) {
+        params.set('session_id', msg.sessionId.trim());
+      }
+      const qs = params.toString() ? `?${params.toString()}` : '';
       const res = await daemonFetch(`/api/project-context${qs}`);
       if (!res.ok) {
         return { ok: false, error: `Project context HTTP ${res.status}` };

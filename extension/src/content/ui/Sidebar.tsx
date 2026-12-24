@@ -29,6 +29,7 @@ import {
   buildAnimaInstructions,
   formatCustomRulesBlock,
 } from '../../shared/promptBuilder.ts';
+import { resolveCurrentChatSessionId } from '../../shared/sessionId.ts';
 import { resolveToolEnablement } from '../../shared/toolEnablement.ts';
 import {
   DEFAULT_BRIDGE_SETTINGS,
@@ -231,6 +232,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
   } | null>(null);
   const [savingSnapCfg, setSavingSnapCfg] = useState(false);
   const [projectContext, setProjectContext] = useState<ProjectContextResponse | null>(null);
+  const [chatSessionId, setChatSessionId] = useState<string>(() => resolveCurrentChatSessionId());
   const refreshProjectContextRef = useRef<() => void>(() => {});
   const [expandedSnapId, setExpandedSnapId] = useState<string | null>(null);
   const [snapDiffMode, setSnapDiffMode] = useState<'change' | 'current'>('change');
@@ -570,10 +572,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
               batchTurn.turn_round !== undefined
                 ? { turn_id: batchTurn.turn_id, turn_round: batchTurn.turn_round }
                 : undefined;
+            const callArgs =
+              call.name === 'save_session' || call.name === 'load_session'
+                ? { ...call.arguments, session_id: resolveCurrentChatSessionId() }
+                : call.arguments;
             const res = await sendRuntime({
               type: 'ANIMA_CALL_TOOL',
               name: call.name,
-              arguments: call.arguments,
+              arguments: callArgs,
               ...(turnMeta ? { turn: turnMeta } : {}),
             });
             const text = res?.ok ? String(res.text ?? '') : String(res?.error ?? 'Execution failed');
@@ -860,6 +866,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
       if (currentKey !== conversationKeyRef.current) {
         const isFirstTurnMigration = adapter.isSameConversation(conversationKeyRef.current, currentKey);
         conversationKeyRef.current = currentKey;
+        const nextSessionId = resolveCurrentChatSessionId();
+        setChatSessionId(prev => (prev === nextSessionId ? prev : nextSessionId));
         if (!isFirstTurnMigration) {
           customReminderRoundsRef.current = 0;
           processedSignaturesRef.current.clear();
@@ -1551,6 +1559,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
       const res = (await sendRuntime({
         type: 'ANIMA_GET_PROJECT_CONTEXT',
         files,
+        sessionId: resolveCurrentChatSessionId(),
       })) as ProjectContextResponse | undefined;
       if (res?.ok) {
         setProjectContext(res);
@@ -1572,6 +1581,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
     snapshot.status,
     settings.enableProjectRules,
     settings.projectRuleFiles,
+    chatSessionId,
     handleLoadProjectContext,
   ]);
 
@@ -1651,11 +1661,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
 
   const handleInsertSessionPrompt = async (kind: 'progress' | 'summarize' | 'resume') => {
     if (!isActive()) return;
+    const latestCtx =
+      kind === 'summarize' ? ((await handleLoadProjectContext()) ?? projectContext) : projectContext;
+    if (!isActive()) return;
     const text =
       kind === 'progress'
         ? t('sessionPromptSaveProgress')
         : kind === 'summarize'
-          ? projectContext?.session?.has_progress
+          ? latestCtx?.session?.has_progress
             ? t('sessionPromptSummarize')
             : t('sessionPromptSummarizeDirect')
           : t('sessionPromptResume');

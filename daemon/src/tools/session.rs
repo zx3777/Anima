@@ -13,7 +13,8 @@ use crate::util::atomic_write;
 pub const MAX_PROJECT_RULES_BYTES: usize = 16 * 1024;
 pub const MAX_SUMMARY_BYTES: usize = 16 * 1024;
 pub const MAX_PROGRESS_BYTES: usize = 32 * 1024;
-pub const MAX_HISTORY_FILES: usize = 5;
+pub const MAX_SESSION_DIRS: usize = 20;
+pub const DEFAULT_SESSION_ID: &str = "default";
 
 pub const ALLOWED_PROJECT_RULE_FILES: &[&str] =
     &["AGENTS.md", "GEMINI.md", "CLAUDE.md", "RULE.md", "SKILL.md"];
@@ -45,14 +46,14 @@ pub fn definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "save_session".to_string(),
-            description: "Save mid-session progress checkpoints (mode='progress', appended) or a final consolidated session handoff summary (mode='summary', replaces summary and clears checkpoints) for the current workspace under ~/.anima/sessions/.".to_string(),
+            description: "Save mid-session progress checkpoints (mode='progress', appended to this chat's directory) or a final consolidated session handoff summary (mode='summary', archives to this chat's directory, updates project latest_summary.md, and clears this chat's checkpoints) under ~/.anima/sessions/<project>/.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "mode": {
                         "type": "string",
                         "enum": ["progress", "summary"],
-                        "description": "'progress' appends a timestamped milestone checkpoint; 'summary' writes the final consolidated handoff summary and clears prior checkpoints."
+                        "description": "'progress' appends a timestamped milestone checkpoint; 'summary' writes the final consolidated handoff summary and clears prior checkpoints for this chat."
                     },
                     "content": {
                         "type": "string",
@@ -61,6 +62,10 @@ pub fn definitions() -> Vec<ToolDefinition> {
                     "title": {
                         "type": "string",
                         "description": "Optional short topic or milestone title (<= 80 chars)."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Internal chat session identifier injected automatically by the browser bridge. Leave omitted."
                     }
                 },
                 "required": ["mode", "content"],
@@ -69,7 +74,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "load_session".to_string(),
-            description: "Load the saved final session summary (target='summary', default, used when resuming in a new chat) or mid-session progress checkpoints (target='progress', used when compiling a final summary) for the current workspace.".to_string(),
+            description: "Load the project's latest final session summary (target='summary', default, used when resuming in a new chat) or the current chat's mid-session progress checkpoints (target='progress', used when compiling a final summary).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -77,6 +82,10 @@ pub fn definitions() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["summary", "progress"],
                         "description": "Which session record to read: 'summary' (default) or 'progress'."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Internal chat session identifier for target='progress', injected automatically by the browser bridge. Leave omitted."
                     }
                 },
                 "additionalProperties": false
@@ -94,42 +103,107 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn workspace_key(root: &Path) -> String {
+fn sanitize_folder_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for c in raw.chars() {
+        if c.is_alphanumeric() || c == '-' || c == '_' {
+            if c == '_' {
+                if !prev_underscore {
+                    out.push('_');
+                    prev_underscore = true;
+                }
+            } else {
+                out.push(c);
+                prev_underscore = false;
+            }
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+        if out.chars().count() >= 32 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(['_', '-']);
+    if trimmed.is_empty() {
+        "workspace".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn sanitize_session_id(raw: Option<&str>) -> String {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_SESSION_ID.to_string();
+    };
+    let mut out = String::with_capacity(s.len().min(64));
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        DEFAULT_SESSION_ID.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn project_dir_name(root: &Path) -> String {
     let raw = root.to_string_lossy();
     #[cfg(windows)]
     let normalized = raw.to_lowercase();
     #[cfg(not(windows))]
     let normalized = raw.into_owned();
-    format!("{:016x}", fnv1a_64(normalized.as_bytes()))
+    let hash = fnv1a_64(normalized.as_bytes());
+    let short_hash = format!("{:08x}", (hash ^ (hash >> 32)) as u32);
+    let folder = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(sanitize_folder_name)
+        .unwrap_or_else(|| "workspace".to_string());
+    format!("{folder}-{short_hash}")
 }
 
 fn sessions_dir(home_dir: &Path) -> PathBuf {
     home_dir.join("sessions")
 }
 
-fn summary_path(home_dir: &Path, key: &str) -> PathBuf {
-    sessions_dir(home_dir).join(format!("{key}.summary.md"))
+fn project_dir(home_dir: &Path, root: &Path) -> PathBuf {
+    sessions_dir(home_dir).join(project_dir_name(root))
 }
 
-fn progress_path(home_dir: &Path, key: &str) -> PathBuf {
-    sessions_dir(home_dir).join(format!("{key}.progress.md"))
+fn latest_summary_path(proj_dir: &Path) -> PathBuf {
+    proj_dir.join("latest_summary.md")
 }
 
-fn history_dir(home_dir: &Path, key: &str) -> PathBuf {
-    sessions_dir(home_dir).join(format!("{key}.history"))
+fn chat_sessions_root(proj_dir: &Path) -> PathBuf {
+    proj_dir.join("sessions")
+}
+
+fn chat_session_dir(proj_dir: &Path, session_id: &str) -> PathBuf {
+    chat_sessions_root(proj_dir).join(session_id)
+}
+
+fn session_progress_path(proj_dir: &Path, session_id: &str) -> PathBuf {
+    chat_session_dir(proj_dir, session_id).join("progress.md")
+}
+
+fn session_summary_path(proj_dir: &Path, session_id: &str) -> PathBuf {
+    chat_session_dir(proj_dir, session_id).join("summary.md")
 }
 
 fn epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn epoch_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
         .unwrap_or(0)
 }
 
@@ -196,7 +270,7 @@ fn sanitize_header_value(raw: &str) -> String {
 fn parse_summary_meta(raw: &str) -> (Option<String>, Option<String>) {
     let mut title = None;
     let mut updated_at = None;
-    for line in raw.lines().take(6) {
+    for line in raw.lines().take(8) {
         let trimmed = line.trim();
         if let Some(rest) = trimmed
             .strip_prefix("<!-- title:")
@@ -223,9 +297,60 @@ fn count_progress_entries(raw: &str) -> usize {
     raw.lines().filter(|l| l.starts_with("## [")).count()
 }
 
+fn dir_latest_mtime(dir: &Path) -> SystemTime {
+    let mut latest = fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .unwrap_or(UNIX_EPOCH);
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
+                if mtime > latest {
+                    latest = mtime;
+                }
+            }
+        }
+    }
+    latest
+}
+
+fn prune_session_dirs(proj_dir: &Path, keep_session_id: &str) {
+    let root = chat_sessions_root(proj_dir);
+    let Ok(rd) = fs::read_dir(&root) else {
+        return;
+    };
+    let mut dirs: Vec<(SystemTime, String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let mtime = dir_latest_mtime(&path);
+            Some((mtime, name, path))
+        })
+        .collect();
+    if dirs.len() <= MAX_SESSION_DIRS {
+        return;
+    }
+    dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut to_remove = dirs.len() - MAX_SESSION_DIRS;
+    for (_, name, path) in dirs {
+        if to_remove == 0 {
+            break;
+        }
+        if name == keep_session_id {
+            continue;
+        }
+        let _ = fs::remove_dir_all(path);
+        to_remove -= 1;
+    }
+}
+
 pub fn collect_project_context(
     ctx: &ToolContext,
     requested_files: &[String],
+    session_id: Option<&str>,
 ) -> ProjectContextPayload {
     let Ok(root) = ctx.primary_root() else {
         return ProjectContextPayload {
@@ -297,7 +422,7 @@ pub fn collect_project_context(
         }
     }
 
-    let session = inspect_session_status_for_root(&ctx.home_dir, &root);
+    let session = inspect_session_status_for_root(&ctx.home_dir, &root, session_id);
     ProjectContextPayload {
         root: root.to_string_lossy().to_string(),
         rules,
@@ -305,10 +430,15 @@ pub fn collect_project_context(
     }
 }
 
-pub fn inspect_session_status_for_root(home_dir: &Path, root: &Path) -> SessionStatusInfo {
-    let key = workspace_key(root);
-    let sum_path = summary_path(home_dir, &key);
-    let prog_path = progress_path(home_dir, &key);
+pub fn inspect_session_status_for_root(
+    home_dir: &Path,
+    root: &Path,
+    session_id: Option<&str>,
+) -> SessionStatusInfo {
+    let proj_dir = project_dir(home_dir, root);
+    let sid = sanitize_session_id(session_id);
+    let sum_path = latest_summary_path(&proj_dir);
+    let prog_path = session_progress_path(&proj_dir, &sid);
 
     let (has_summary, summary_title, summary_updated_at) = match fs::read_to_string(&sum_path) {
         Ok(text) if !text.trim().is_empty() => {
@@ -332,24 +462,6 @@ pub fn inspect_session_status_for_root(home_dir: &Path, root: &Path) -> SessionS
         summary_updated_at,
         has_progress,
         progress_count,
-    }
-}
-
-fn prune_history(dir: &Path) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .collect();
-    files.sort();
-    if files.len() > MAX_HISTORY_FILES {
-        let remove_count = files.len() - MAX_HISTORY_FILES;
-        for old in files.into_iter().take(remove_count) {
-            let _ = fs::remove_file(old);
-        }
     }
 }
 
@@ -386,6 +498,7 @@ struct SaveSessionArgs {
     mode: String,
     content: String,
     title: Option<String>,
+    session_id: Option<String>,
 }
 
 pub async fn save_session(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
@@ -397,10 +510,11 @@ pub async fn save_session(ctx: &ToolContext, args: Value) -> Result<ToolOutput> 
     }
 
     let root = ctx.primary_root()?;
-    let key = workspace_key(&root);
-    let dir = sessions_dir(&ctx.home_dir);
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("failed to create sessions dir: {}", dir.display()))?;
+    let proj_dir = project_dir(&ctx.home_dir, &root);
+    let sid = sanitize_session_id(params.session_id.as_deref());
+    let sdir = chat_session_dir(&proj_dir, &sid);
+    fs::create_dir_all(&sdir)
+        .with_context(|| format!("failed to create session dir: {}", sdir.display()))?;
 
     let ts = format_utc_timestamp(epoch_secs());
     let title = params
@@ -411,7 +525,7 @@ pub async fn save_session(ctx: &ToolContext, args: Value) -> Result<ToolOutput> 
 
     match params.mode.as_str() {
         "progress" => {
-            let path = progress_path(&ctx.home_dir, &key);
+            let path = session_progress_path(&proj_dir, &sid);
             let existing = fs::read_to_string(&path).unwrap_or_default();
             let heading = match &title {
                 Some(t) => format!("## [{ts}] {t}"),
@@ -428,25 +542,19 @@ pub async fn save_session(ctx: &ToolContext, args: Value) -> Result<ToolOutput> 
 
             let final_text = trim_progress_to_limit(&combined, MAX_PROGRESS_BYTES);
             atomic_write(&path, final_text.as_bytes())?;
+            prune_session_dirs(&proj_dir, &sid);
             let count = count_progress_entries(&final_text);
             Ok(ToolOutput::ok(format!(
-                "Saved mid-session progress checkpoint #{count} ({} bytes) for workspace {}.",
+                "Saved mid-session progress checkpoint #{count} ({} bytes) for session '{sid}' in workspace {}.",
                 final_text.len(),
                 root.display()
             )))
         }
         "summary" => {
-            let sum_path = summary_path(&ctx.home_dir, &key);
-            if sum_path.exists() {
-                let hdir = history_dir(&ctx.home_dir, &key);
-                if fs::create_dir_all(&hdir).is_ok() {
-                    let archive = hdir.join(format!("{}.summary.md", epoch_ms()));
-                    let _ = fs::copy(&sum_path, &archive);
-                    prune_history(&hdir);
-                }
-            }
-
-            let mut header = format!("<!-- updated_at: {ts} -->\n");
+            let ws_header = sanitize_header_value(&root.to_string_lossy());
+            let mut header = format!(
+                "<!-- workspace: {ws_header} -->\n<!-- session: {sid} -->\n<!-- updated_at: {ts} -->\n"
+            );
             if let Some(t) = &title {
                 header.push_str(&format!("<!-- title: {t} -->\n"));
             }
@@ -466,22 +574,28 @@ pub async fn save_session(ctx: &ToolContext, args: Value) -> Result<ToolOutput> 
             }
             full.push('\n');
 
-            atomic_write(&sum_path, full.as_bytes())?;
+            let chat_sum_path = session_summary_path(&proj_dir, &sid);
+            atomic_write(&chat_sum_path, full.as_bytes())?;
 
-            let prog_path = progress_path(&ctx.home_dir, &key);
+            let latest_path = latest_summary_path(&proj_dir);
+            atomic_write(&latest_path, full.as_bytes())?;
+
+            let prog_path = session_progress_path(&proj_dir, &sid);
             let cleared_progress = if prog_path.exists() {
                 fs::remove_file(&prog_path).is_ok()
             } else {
                 false
             };
 
+            prune_session_dirs(&proj_dir, &sid);
+
             let note = if cleared_progress {
-                " Cleared prior mid-session progress checkpoints."
+                " Cleared prior mid-session progress checkpoints for this chat."
             } else {
                 ""
             };
             Ok(ToolOutput::ok(format!(
-                "Saved final session summary ({} bytes) for workspace {}.{note}",
+                "Saved final session summary ({} bytes) for session '{sid}' and updated project latest_summary.md for workspace {}.{note}",
                 full.len(),
                 root.display()
             )))
@@ -493,6 +607,7 @@ pub async fn save_session(ctx: &ToolContext, args: Value) -> Result<ToolOutput> 
 #[derive(Deserialize)]
 struct LoadSessionArgs {
     target: Option<String>,
+    session_id: Option<String>,
 }
 
 pub async fn load_session(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
@@ -500,11 +615,11 @@ pub async fn load_session(ctx: &ToolContext, args: Value) -> Result<ToolOutput> 
         serde_json::from_value(args).context("invalid load_session arguments")?;
     let target = params.target.as_deref().unwrap_or("summary");
     let root = ctx.primary_root()?;
-    let key = workspace_key(&root);
+    let proj_dir = project_dir(&ctx.home_dir, &root);
 
     match target {
         "summary" => {
-            let path = summary_path(&ctx.home_dir, &key);
+            let path = latest_summary_path(&proj_dir);
             if !path.exists() {
                 return Ok(ToolOutput::ok(format!(
                     "(No saved final session summary found for workspace {}.)",
@@ -519,16 +634,17 @@ pub async fn load_session(ctx: &ToolContext, args: Value) -> Result<ToolOutput> 
             )))
         }
         "progress" => {
-            let path = progress_path(&ctx.home_dir, &key);
+            let sid = sanitize_session_id(params.session_id.as_deref());
+            let path = session_progress_path(&proj_dir, &sid);
             if !path.exists() {
                 return Ok(ToolOutput::ok(format!(
-                    "(No saved mid-session progress checkpoints found for workspace {}.)",
+                    "(No saved mid-session progress checkpoints found for session '{sid}' in workspace {}.)",
                     root.display()
                 )));
             }
             let (text, _) = read_bounded_utf8(&path, MAX_PROGRESS_BYTES)?;
             Ok(ToolOutput::ok(format!(
-                "[session progress checkpoints | workspace: {}]\n{}",
+                "[session progress checkpoints | session: {sid} | workspace: {}]\n{}",
                 root.display(),
                 text
             )))
@@ -573,14 +689,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn progress_then_summary_lifecycle() {
+    async fn progress_then_summary_lifecycle_isolated_by_session() {
         let id = uuid::Uuid::new_v4().simple();
         let base = std::env::temp_dir().join(format!("anima_session_test_{id}"));
         let ctx = make_test_ctx(&base);
 
         let r1 = save_session(
             &ctx,
-            json!({ "mode": "progress", "title": "Step 1", "content": "Finished parser." }),
+            json!({
+                "mode": "progress",
+                "session_id": "gemini_chat1",
+                "title": "Step 1",
+                "content": "Finished parser."
+            }),
         )
         .await
         .unwrap();
@@ -589,22 +710,50 @@ mod tests {
 
         let r2 = save_session(
             &ctx,
-            json!({ "mode": "progress", "title": "Step 2", "content": "Fixed tests." }),
+            json!({
+                "mode": "progress",
+                "session_id": "gemini_chat1",
+                "title": "Step 2",
+                "content": "Fixed tests."
+            }),
         )
         .await
         .unwrap();
         assert!(r2.text.contains("#2"));
 
-        let prog = load_session(&ctx, json!({ "target": "progress" }))
-            .await
-            .unwrap();
-        assert!(prog.text.contains("Finished parser."));
-        assert!(prog.text.contains("Fixed tests."));
+        // Chat 2 sees zero progress from Chat 1.
+        let prog_chat2 = load_session(
+            &ctx,
+            json!({ "target": "progress", "session_id": "gemini_chat2" }),
+        )
+        .await
+        .unwrap();
+        assert!(prog_chat2.text.contains("No saved mid-session progress"));
 
+        let ws = ctx.primary_root().unwrap();
+        let s1 = inspect_session_status_for_root(&ctx.home_dir, &ws, Some("gemini_chat1"));
+        assert!(s1.has_progress);
+        assert_eq!(s1.progress_count, 2);
+        let s2 = inspect_session_status_for_root(&ctx.home_dir, &ws, Some("gemini_chat2"));
+        assert!(!s2.has_progress);
+        assert_eq!(s2.progress_count, 0);
+
+        // Chat 1 still reads both checkpoints.
+        let prog_chat1 = load_session(
+            &ctx,
+            json!({ "target": "progress", "session_id": "gemini_chat1" }),
+        )
+        .await
+        .unwrap();
+        assert!(prog_chat1.text.contains("Finished parser."));
+        assert!(prog_chat1.text.contains("Fixed tests."));
+
+        // Chat 1 saves final summary -> updates latest_summary.md and clears chat1 progress.
         let sum_save = save_session(
             &ctx,
             json!({
                 "mode": "summary",
+                "session_id": "gemini_chat1",
                 "title": "Parser refactor",
                 "content": "Completed parser and tests. Next: deploy."
             }),
@@ -613,13 +762,52 @@ mod tests {
         .unwrap();
         assert!(sum_save.text.contains("Cleared prior mid-session progress"));
 
-        let sum_load = load_session(&ctx, json!({})).await.unwrap();
-        assert!(sum_load.text.contains("Completed parser and tests."));
-
-        let prog_after = load_session(&ctx, json!({ "target": "progress" }))
+        // Chat 2 (or a brand new chat) loads the project's latest_summary.md seamlessly.
+        let sum_load = load_session(&ctx, json!({ "session_id": "gemini_chat2" }))
             .await
             .unwrap();
+        assert!(sum_load.text.contains("Completed parser and tests."));
+        assert!(sum_load.text.contains("<!-- session: gemini_chat1 -->"));
+
+        let prog_after = load_session(
+            &ctx,
+            json!({ "target": "progress", "session_id": "gemini_chat1" }),
+        )
+        .await
+        .unwrap();
         assert!(prog_after.text.contains("No saved mid-session progress"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn prunes_old_session_dirs_beyond_limit() {
+        let id = uuid::Uuid::new_v4().simple();
+        let base = std::env::temp_dir().join(format!("anima_prune_test_{id}"));
+        let ctx = make_test_ctx(&base);
+
+        for i in 0..(MAX_SESSION_DIRS + 3) {
+            let sid = format!("chat_{i:02}");
+            save_session(
+                &ctx,
+                json!({
+                    "mode": "progress",
+                    "session_id": sid,
+                    "content": format!("Checkpoint for {sid}")
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        let ws = ctx.primary_root().unwrap();
+        let proj = project_dir(&ctx.home_dir, &ws);
+        let count = fs::read_dir(chat_sessions_root(&proj))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .count();
+        assert_eq!(count, MAX_SESSION_DIRS);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -644,6 +832,7 @@ mod tests {
                 "README.md".to_string(),
                 "../evil.md".to_string(),
             ],
+            None,
         );
         assert_eq!(payload.rules.len(), 2);
         assert_eq!(payload.rules[0].name, "agents.md");
