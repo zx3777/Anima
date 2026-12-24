@@ -15,13 +15,8 @@ pub const MAX_SUMMARY_BYTES: usize = 16 * 1024;
 pub const MAX_PROGRESS_BYTES: usize = 32 * 1024;
 pub const MAX_HISTORY_FILES: usize = 5;
 
-pub const ALLOWED_PROJECT_RULE_FILES: &[&str] = &[
-    "AGENTS.md",
-    "GEMINI.md",
-    "CLAUDE.md",
-    "RULE.md",
-    "SKILL.md",
-];
+pub const ALLOWED_PROJECT_RULE_FILES: &[&str] =
+    &["AGENTS.md", "GEMINI.md", "CLAUDE.md", "RULE.md", "SKILL.md"];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectRuleEntry {
@@ -170,8 +165,8 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
 }
 
 fn read_bounded_utf8(path: &Path, limit: usize) -> Result<(String, bool)> {
-    let file = fs::File::open(path)
-        .with_context(|| format!("failed to open file: {}", path.display()))?;
+    let file =
+        fs::File::open(path).with_context(|| format!("failed to open file: {}", path.display()))?;
     let mut buf = Vec::new();
     file.take((limit + 1) as u64)
         .read_to_end(&mut buf)
