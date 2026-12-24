@@ -99,7 +99,7 @@ test('defers large upstream MCP servers while keeping builtin and small upstream
   assert.match(text, /- rea \(20 tools\): call search_tools/);
 });
 
-test('buildAnimaInstructions appends matched project rules and 1-line session summary hint', () => {
+test('buildAnimaInstructions appends matched project rules without auto-injecting session hint', () => {
   const tools = [
     {
       name: 'read_file',
@@ -135,9 +135,6 @@ test('buildAnimaInstructions appends matched project rules and 1-line session su
   assert.match(text, /### agents\.md/);
   assert.match(text, /Always run tests\./);
   assert.match(text, /### GEMINI\.md \(truncated at 16 KB; use read_file for full text\)/);
-  assert.match(
-    text,
-    /Saved session summary available \(2026-12-24 16:00 UTC \| "Auth refactor"\): call load_session\(\)/,
-  );
+  assert.doesNotMatch(text, /Saved session summary available/);
   assert.match(text, /<anima_custom_rules>/);
 });

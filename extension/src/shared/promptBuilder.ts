@@ -1,4 +1,4 @@
-import type { AnimaTool, ProjectContextResponse, ProjectRuleEntry, SessionStatusInfo } from './types.ts';
+import type { AnimaTool, ProjectContextResponse, ProjectRuleEntry } from './types.ts';
 
 function formatCompactSignature(tool: AnimaTool): string {
   const schema = tool.inputSchema ?? {};
@@ -73,15 +73,6 @@ export function formatProjectRulesBlock(rules?: ProjectRuleEntry[]): string {
   if (parts.length === 1) return '';
   parts[parts.length - 1] = '</anima_project_rules>';
   return parts.join('\n');
-}
-
-export function formatSessionHintLine(session?: SessionStatusInfo | null): string {
-  if (!session?.has_summary) return '';
-  const meta: string[] = [];
-  if (session.summary_updated_at) meta.push(session.summary_updated_at);
-  if (session.summary_title) meta.push(`"${session.summary_title}"`);
-  const detail = meta.length > 0 ? ` (${meta.join(' | ')})` : '';
-  return `Saved session summary available${detail}: call load_session() to resume prior work if requested.`;
 }
 
 export interface BuildInstructionsOptions {
@@ -159,11 +150,6 @@ export function buildAnimaInstructions(
   const projectRulesBlock = formatProjectRulesBlock(options?.projectContext?.rules);
   if (projectRulesBlock) {
     header.push('', projectRulesBlock);
-  }
-
-  const sessionHint = formatSessionHintLine(options?.projectContext?.session);
-  if (sessionHint) {
-    header.push('', sessionHint);
   }
 
   const customBlock = formatCustomRulesBlock(customInstructions);
