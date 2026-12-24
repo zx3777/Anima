@@ -82,6 +82,21 @@ const en = {
   autoAttachLarge: 'Auto-attach large results as .txt file',
   attachmentThreshold: 'Attachment threshold (chars)',
   deferLargeUpstreams: 'Defer large upstream MCP servers (>15 tools, expand via search_tools)',
+  enableProjectRules: 'Auto-load project rule files (case-insensitive)',
+  projectRulesMatched: 'Matched',
+  projectRulesNone: 'No selected rule file found in workspace root',
+  sessionSaveProgress: 'Save Progress',
+  sessionSummarize: 'Summarize Chat',
+  sessionResume: 'Resume',
+  sessionPromptSaveProgress:
+    'Summarize the key milestone or decisions just completed in this conversation as concise Markdown bullets and call save_session with {"mode": "progress", "title": "...", "content": "..."}.',
+  sessionPromptSummarize:
+    'First call load_session with {"target": "progress"} to retrieve all mid-session checkpoints saved earlier, then combine them with the rest of this conversation into one concise, deduplicated final handoff summary (goal, completed changes, key findings/pitfalls, next steps) and save it via save_session with {"mode": "summary", "title": "...", "content": "..."}.',
+  sessionPromptSummarizeDirect:
+    'Summarize this conversation into one concise final handoff summary (goal, completed changes, key findings/pitfalls, next steps) and save it via save_session with {"mode": "summary", "title": "...", "content": "..."}.',
+  sessionPromptResume:
+    'Call load_session with {"target": "summary"} to read the saved final session summary for this workspace, briefly confirm the current state and next steps, then continue the work.',
+  toastSessionPromptInserted: 'Inserted session action prompt into chat input',
   bm25Routing: 'BM25 intent routing before instruction insert',
   bm25TopK: 'BM25 Top-K tools',
   snapshotsEnabledToggle: 'Enable file snapshots (saved to config.toml)',
@@ -238,6 +253,21 @@ const zhTW: Partial<Messages> = {
   autoAttachLarge: '超長結果自動轉成 .txt 附件',
   attachmentThreshold: '附件門檻（字元數）',
   deferLargeUpstreams: '延遲載入大型上游 MCP（>15 工具時透過 search_tools 按需展開）',
+  enableProjectRules: '自動讀取專案規則檔（不分大小寫）',
+  projectRulesMatched: '已匹配',
+  projectRulesNone: '目前工作區根目錄未找到所選規則檔',
+  sessionSaveProgress: '存進度',
+  sessionSummarize: '總結會話',
+  sessionResume: '續接',
+  sessionPromptSaveProgress:
+    '請把目前階段剛完成的關鍵進展、改動與結論濃縮成精簡 Markdown 條目，呼叫 save_session（mode="progress"）追加保存。',
+  sessionPromptSummarize:
+    '請先呼叫 load_session（target="progress"）讀取本會話已保存的所有階段進度，再結合目前對話上下文合併去重，整理成一份精煉的最終交接總結（目標、已完成改動、關鍵結論/坑點、下一步待辦），呼叫 save_session（mode="summary"）保存。',
+  sessionPromptSummarizeDirect:
+    '請結合目前對話上下文整理成一份精煉的最終交接總結（目標、已完成改動、關鍵結論/坑點、下一步待辦），呼叫 save_session（mode="summary"）保存。',
+  sessionPromptResume:
+    '請呼叫 load_session（target="summary"）讀取本工作區上次保存的最終會話總結，簡要確認目前進度與下一步後繼續推進。',
+  toastSessionPromptInserted: '已插入會話操作指令到輸入框',
   bm25Routing: '插入說明前先做 BM25 意圖路由',
   bm25TopK: 'BM25 Top-K 工具數',
   snapshotsEnabledToggle: '啟用檔案快照（永久寫入 config.toml）',
@@ -381,6 +411,21 @@ const zhCN: Partial<Messages> = {
   autoAttachLarge: '超长结果自动转成 .txt 附件',
   attachmentThreshold: '附件阈值（字符数）',
   deferLargeUpstreams: '延迟加载大型上游 MCP（>15 工具时通过 search_tools 按需展开）',
+  enableProjectRules: '自动读取项目规则文件（不区分大小写）',
+  projectRulesMatched: '已匹配',
+  projectRulesNone: '当前工作区根目录未找到所选规则文件',
+  sessionSaveProgress: '存进度',
+  sessionSummarize: '总结会话',
+  sessionResume: '续接',
+  sessionPromptSaveProgress:
+    '请把当前阶段刚完成的关键进展、改动文件与结论浓缩成精简 Markdown 条目，调用 save_session（mode="progress"）追加保存。',
+  sessionPromptSummarize:
+    '请先调用 load_session（target="progress"）读取本会话已保存的所有阶段进度，再结合当前对话上下文合并去重，整理成一份精炼的最终交接总结（任务目标、已完成改动、关键结论/踩坑、下一步待办），调用 save_session（mode="summary"）保存。',
+  sessionPromptSummarizeDirect:
+    '请结合当前对话上下文整理成一份精炼的最终交接总结（任务目标、已完成改动、关键结论/踩坑、下一步待办），调用 save_session（mode="summary"）保存。',
+  sessionPromptResume:
+    '请调用 load_session（target="summary"）读取本工作区上次保存的最终会话总结，简要确认当前进度与下一步计划后继续推进。',
+  toastSessionPromptInserted: '已插入会话指令到输入框',
   bm25Routing: '插入说明前先做 BM25 意图路由',
   bm25TopK: 'BM25 Top-K 工具数',
   snapshotsEnabledToggle: '启用文件快照（永久写入 config.toml）',
@@ -523,6 +568,21 @@ const es: Partial<Messages> = {
   autoAttachLarge: 'Adjuntar resultados largos como archivo .txt',
   attachmentThreshold: 'Umbral de adjunto (caracteres)',
   deferLargeUpstreams: 'Diferir MCPs externos grandes (>15 herramientas, expandir con search_tools)',
+  enableProjectRules: 'Cargar archivos de reglas del proyecto (sin distinción de mayúsculas)',
+  projectRulesMatched: 'Coincidencias',
+  projectRulesNone: 'No se encontró ningún archivo seleccionado en la raíz',
+  sessionSaveProgress: 'Guardar avance',
+  sessionSummarize: 'Resumir chat',
+  sessionResume: 'Reanudar',
+  sessionPromptSaveProgress:
+    'Resume el hito recién completado en viñetas Markdown breves y llama a save_session con {"mode": "progress", "title": "...", "content": "..."}.',
+  sessionPromptSummarize:
+    'Primero llama a load_session con {"target": "progress"} para leer todos los avances guardados, combínalos con esta conversación en un resumen final conciso (objetivo, cambios, hallazgos, próximos pasos) y guárdalo con save_session (mode="summary").',
+  sessionPromptSummarizeDirect:
+    'Resume esta conversación en un resumen final conciso (objetivo, cambios, hallazgos, próximos pasos) y guárdalo con save_session (mode="summary").',
+  sessionPromptResume:
+    'Llama a load_session con {"target": "summary"} para leer el resumen final guardado de este espacio de trabajo, confirma brevemente el estado y continúa.',
+  toastSessionPromptInserted: 'Instrucción de sesión insertada en el chat',
   bm25Routing: 'Enrutado de intención BM25 antes de insertar',
   bm25TopK: 'Herramientas Top-K de BM25',
   saveReconnect: 'Guardar y reconectar',

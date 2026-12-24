@@ -2,6 +2,7 @@ import { clampCountdownMs } from './approvalPlan.ts';
 import { LOCALES, type LanguagePreference } from './i18n.ts';
 import {
   DEFAULT_BRIDGE_SETTINGS,
+  PROJECT_RULE_FILE_OPTIONS,
   type ApprovalMode,
   type BridgeSettings,
   type ThemePreference,
@@ -61,6 +62,11 @@ export function migrateBridgeSettings(raw: unknown): BridgeSettings {
       typeof merged.deferLargeUpstreams === 'boolean'
         ? merged.deferLargeUpstreams
         : DEFAULT_BRIDGE_SETTINGS.deferLargeUpstreams,
+    enableProjectRules:
+      typeof merged.enableProjectRules === 'boolean'
+        ? merged.enableProjectRules
+        : DEFAULT_BRIDGE_SETTINGS.enableProjectRules,
+    projectRuleFiles: normalizeProjectRuleFiles(merged.projectRuleFiles),
     readOnlyInstant:
       typeof merged.readOnlyInstant === 'boolean'
         ? merged.readOnlyInstant
@@ -111,4 +117,20 @@ export function clampCustomReminderRounds(value: unknown): number {
     return DEFAULT_BRIDGE_SETTINGS.customInstructionsEveryNRounds;
   }
   return Math.min(Math.floor(n), 100);
+}
+
+export function normalizeProjectRuleFiles(value: unknown): string[] {
+  if (!Array.isArray(value)) return [...DEFAULT_BRIDGE_SETTINGS.projectRuleFiles];
+  const allowed = new Map<string, string>(
+    PROJECT_RULE_FILE_OPTIONS.map(name => [name.toLowerCase(), name]),
+  );
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const canon = allowed.get(item.trim().toLowerCase());
+    if (canon && !out.includes(canon)) {
+      out.push(canon);
+    }
+  }
+  return out;
 }

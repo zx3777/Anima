@@ -4,6 +4,7 @@ pub mod exec;
 pub mod forge;
 pub mod fs;
 pub mod search;
+pub mod session;
 pub mod snapshots;
 
 use serde_json::Value;
@@ -128,6 +129,7 @@ pub fn builtin_definitions() -> Vec<ToolDefinition> {
     defs.extend(capability::definitions());
     defs.extend(snapshots::definitions());
     defs.extend(discovery::definitions());
+    defs.extend(session::definitions());
     defs
 }
 
@@ -170,6 +172,8 @@ pub async fn dispatch_tool_call(
             "diff_snapshot" => snapshots::diff_snapshot(ctx, arguments).await,
             "restore_snapshot" => snapshots::restore_snapshot(ctx, arguments).await,
             "search_tools" => discovery::search_tools(ctx, arguments).await,
+            "save_session" => session::save_session(ctx, arguments).await,
+            "load_session" => session::load_session(ctx, arguments).await,
             _ => anyhow::bail!("unhandled built-in tool: {name}"),
         },
         ToolLookup::Dynamic(tool) => forge::execute_dynamic_tool(ctx, &tool, arguments).await,

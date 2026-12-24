@@ -33,6 +33,7 @@ import { resolveToolEnablement } from '../../shared/toolEnablement.ts';
 import {
   DEFAULT_BRIDGE_SETTINGS,
   HIGH_RISK_TOOLS,
+  PROJECT_RULE_FILE_OPTIONS,
   type AnimaTool,
   type ApprovalMode,
   type AuditEntry,
@@ -42,6 +43,7 @@ import {
   type GrantApprovalResult,
   type ParsedToolCall,
   type PendingGrant,
+  type ProjectContextResponse,
   type RuntimeBroadcast,
   type RuntimeRequest,
   type SnapshotDiffResponse,
@@ -228,6 +230,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
     snapshot_exec_command: boolean;
   } | null>(null);
   const [savingSnapCfg, setSavingSnapCfg] = useState(false);
+  const [projectContext, setProjectContext] = useState<ProjectContextResponse | null>(null);
+  const refreshProjectContextRef = useRef<() => void>(() => {});
   const [expandedSnapId, setExpandedSnapId] = useState<string | null>(null);
   const [snapDiffMode, setSnapDiffMode] = useState<'change' | 'current'>('change');
   const [snapDiffWrap, setSnapDiffWrap] = useState(true);
@@ -574,6 +578,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
             });
             const text = res?.ok ? String(res.text ?? '') : String(res?.error ?? 'Execution failed');
             const isError = !res?.ok || Boolean(res?.isError);
+            if (call.name === 'save_session' && !isError) {
+              refreshProjectContextRef.current();
+            }
             const recordedFileSnap =
               isMutating && !isError && /(?:\[snapshot:|\|\s*snapshot:)\s*[^\s\])]+/.test(text);
             const recordedExecSnap =
@@ -1528,6 +1535,46 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
     }
   };
 
+  const handleLoadProjectContext = useCallback(
+    async (overrideFiles?: string[]): Promise<ProjectContextResponse | null> => {
+      if (snapshot.status !== 'connected') {
+        setProjectContext(null);
+        return null;
+      }
+      const cur = settingsRef.current;
+      const files =
+        overrideFiles !== undefined
+          ? overrideFiles
+          : cur.enableProjectRules
+            ? cur.projectRuleFiles
+            : [];
+      const res = (await sendRuntime({
+        type: 'ANIMA_GET_PROJECT_CONTEXT',
+        files,
+      })) as ProjectContextResponse | undefined;
+      if (res?.ok) {
+        setProjectContext(res);
+        return res;
+      }
+      return null;
+    },
+    [snapshot.status],
+  );
+
+  useEffect(() => {
+    if (snapshot.status === 'connected') {
+      const files = settings.enableProjectRules ? settings.projectRuleFiles : [];
+      void handleLoadProjectContext(files);
+    } else {
+      setProjectContext(null);
+    }
+  }, [
+    snapshot.status,
+    settings.enableProjectRules,
+    settings.projectRuleFiles,
+    handleLoadProjectContext,
+  ]);
+
   useEffect(() => {
     if (tab === 'settings' && snapshot.status === 'connected') {
       void handleLoadDaemonSnapCfg();
@@ -1548,7 +1595,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
             type: 'ANIMA_ROUTE_TOOLS',
             query: draft,
             topK: settings.bm25TopK,
-            alwaysInclude: ['read_file', 'edit_file', 'propose_capability', 'search_tools'],
+            alwaysInclude: ['read_file', 'edit_file', 'propose_capability', 'search_tools', 'save_session', 'load_session'],
           });
           if (res?.ok && Array.isArray(res.tools)) {
             const routedList = (res.tools as AnimaTool[]).filter(t => enabledTools.has(t.name));
@@ -1564,11 +1611,16 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
     }
 
     if (!isActive()) return;
+    const latestCtx = await handleLoadProjectContext();
+    if (!isActive()) return;
     const instructions = buildAnimaInstructions(
       targetTools,
       routedQuery,
       settingsRef.current.customInstructions,
-      { deferLargeUpstreams: settings.deferLargeUpstreams && !routedQuery },
+      {
+        deferLargeUpstreams: settings.deferLargeUpstreams && !routedQuery,
+        projectContext: latestCtx,
+      },
     );
     const ok = await adapter.insertText(instructions);
     if (ok) {
@@ -1595,6 +1647,32 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
     } else {
       showToast(t('toastInsertFailed'));
     }
+  };
+
+  const handleInsertSessionPrompt = async (kind: 'progress' | 'summarize' | 'resume') => {
+    if (!isActive()) return;
+    const text =
+      kind === 'progress'
+        ? t('sessionPromptSaveProgress')
+        : kind === 'summarize'
+          ? projectContext?.session?.has_progress
+            ? t('sessionPromptSummarize')
+            : t('sessionPromptSummarizeDirect')
+          : t('sessionPromptResume');
+    const ok = await adapter.insertText(text);
+    showToast(ok ? t('toastSessionPromptInserted') : t('toastInsertFailed'));
+  };
+
+  const handleToggleProjectRuleFile = (fileName: string, checked: boolean) => {
+    const cur = settings.projectRuleFiles;
+    const next = checked
+      ? PROJECT_RULE_FILE_OPTIONS.filter(f => f === fileName || cur.includes(f))
+      : cur.filter(f => f !== fileName);
+    persistSettings({ projectRuleFiles: next });
+  };
+
+  refreshProjectContextRef.current = () => {
+    void handleLoadProjectContext();
   };
 
   insertInstructionsRef.current = () => {
@@ -2715,6 +2793,57 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
             </label>
 
             <label className="anima-toggle">
+              <span>{t('enableProjectRules')}</span>
+              <input
+                type="checkbox"
+                checked={settings.enableProjectRules}
+                onChange={e => persistSettings({ enableProjectRules: e.target.checked })}
+              />
+            </label>
+
+            {settings.enableProjectRules && (
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  padding: '6px 8px',
+                  borderRadius: 6,
+                  border: '1px solid var(--anima-border)',
+                  fontSize: 11,
+                }}
+              >
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 10px' }}>
+                  {PROJECT_RULE_FILE_OPTIONS.map(fileName => (
+                    <label
+                      key={fileName}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={settings.projectRuleFiles.includes(fileName)}
+                        onChange={e => handleToggleProjectRuleFile(fileName, e.target.checked)}
+                      />
+                      <span>{fileName}</span>
+                    </label>
+                  ))}
+                </div>
+                {snapshot.status === 'connected' && (
+                  <div style={{ opacity: 0.72 }}>
+                    {projectContext?.rules && projectContext.rules.length > 0
+                      ? `${t('projectRulesMatched')}: ${projectContext.rules.map(r => r.name).join(', ')}`
+                      : t('projectRulesNone')}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <label className="anima-toggle">
               <span>{t('bm25Routing')}</span>
               <input
                 type="checkbox"
@@ -2828,6 +2957,62 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
           </div>
         )}
       </div>
+
+      {snapshot.status === 'connected' && (
+        <div
+          style={{
+            display: 'flex',
+            gap: 6,
+            padding: '6px 12px 0',
+          }}
+        >
+          <button
+            className="anima-btn"
+            style={{ flex: 1, fontSize: 11, padding: '4px 6px' }}
+            onClick={() => void handleInsertSessionPrompt('progress')}
+          >
+            {t('sessionSaveProgress')}
+            {projectContext?.session?.progress_count
+              ? ` (${projectContext.session.progress_count})`
+              : ''}
+          </button>
+          <button
+            className="anima-btn"
+            style={{ flex: 1, fontSize: 11, padding: '4px 6px' }}
+            onClick={() => void handleInsertSessionPrompt('summarize')}
+          >
+            {t('sessionSummarize')}
+          </button>
+          <button
+            className="anima-btn"
+            style={{
+              flex: 1,
+              fontSize: 11,
+              padding: '4px 6px',
+              ...(projectContext?.session?.has_summary
+                ? {
+                    borderColor: 'var(--anima-fab-border)',
+                    color: 'var(--anima-tab-active-text)',
+                    background: 'var(--anima-tab-active-bg)',
+                  }
+                : {}),
+            }}
+            title={
+              projectContext?.session?.has_summary
+                ? [
+                    projectContext.session.summary_updated_at,
+                    projectContext.session.summary_title,
+                  ]
+                    .filter(Boolean)
+                    .join(' | ')
+                : undefined
+            }
+            onClick={() => void handleInsertSessionPrompt('resume')}
+          >
+            {t('sessionResume')}
+          </button>
+        </div>
+      )}
 
       <div className="anima-footer">
         <button className="anima-btn primary" style={{ flex: 1 }} onClick={() => void handleInsertInstructions()}>

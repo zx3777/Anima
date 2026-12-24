@@ -98,3 +98,46 @@ test('defers large upstream MCP servers while keeping builtin and small upstream
   assert.match(text, /Deferred upstream MCP servers/);
   assert.match(text, /- rea \(20 tools\): call search_tools/);
 });
+
+test('buildAnimaInstructions appends matched project rules and 1-line session summary hint', () => {
+  const tools = [
+    {
+      name: 'read_file',
+      description: 'Read file',
+      origin: 'builtin' as const,
+      inputSchema: { type: 'object' },
+    },
+    {
+      name: 'load_session',
+      description: 'Load session',
+      origin: 'builtin' as const,
+      inputSchema: { type: 'object' },
+    },
+  ];
+  const text = buildAnimaInstructions(tools, undefined, 'My custom rule', {
+    projectContext: {
+      ok: true,
+      root: '/repo',
+      rules: [
+        { name: 'agents.md', content: 'Always run tests.', truncated: false },
+        { name: 'GEMINI.md', content: 'Keep diffs small.', truncated: true },
+      ],
+      session: {
+        has_summary: true,
+        summary_title: 'Auth refactor',
+        summary_updated_at: '2026-12-24 16:00 UTC',
+        has_progress: false,
+        progress_count: 0,
+      },
+    },
+  });
+  assert.match(text, /<anima_project_rules>/);
+  assert.match(text, /### agents\.md/);
+  assert.match(text, /Always run tests\./);
+  assert.match(text, /### GEMINI\.md \(truncated at 16 KB; use read_file for full text\)/);
+  assert.match(
+    text,
+    /Saved session summary available \(2026-12-24 16:00 UTC \| "Auth refactor"\): call load_session\(\)/,
+  );
+  assert.match(text, /<anima_custom_rules>/);
+});

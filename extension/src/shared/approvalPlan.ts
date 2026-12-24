@@ -14,6 +14,8 @@ export const READ_ONLY_TOOLS = new Set([
   'list_snapshots',
   'diff_snapshot',
   'search_tools',
+  'load_session',
+  'save_session',
 ]);
 
 export type ApprovalTier = 'instant' | 'countdown' | 'manual';

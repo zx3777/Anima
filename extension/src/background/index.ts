@@ -512,6 +512,17 @@ async function handleMessage(msg: RuntimeRequest): Promise<unknown> {
       return { ok: true, cleared: data.cleared ?? 0 };
     }
 
+    case 'ANIMA_GET_PROJECT_CONTEXT': {
+      const files = Array.isArray(msg.files) ? msg.files.join(',') : '';
+      const qs = files ? `?files=${encodeURIComponent(files)}` : '';
+      const res = await daemonFetch(`/api/project-context${qs}`);
+      if (!res.ok) {
+        return { ok: false, error: `Project context HTTP ${res.status}` };
+      }
+      const data = (await res.json()) as Record<string, unknown>;
+      return { ok: true, ...data };
+    }
+
     case 'ANIMA_GET_SNAPSHOT_CONFIG': {
       const res = await daemonFetch('/api/config');
       if (!res.ok) {

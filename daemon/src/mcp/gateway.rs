@@ -164,6 +164,7 @@ pub fn build_router(state: GatewayState) -> Router {
             "/api/config/snapshots",
             post(api_config_snapshots_update_handler),
         )
+        .route("/api/project-context", get(api_project_context_handler))
         .route("/api/snapshots", get(api_snapshots_list_handler))
         .route("/api/snapshots/clear", post(api_snapshots_clear_handler))
         .route("/api/snapshots/{id}/diff", get(api_snapshot_diff_handler))
@@ -537,6 +538,39 @@ async fn api_config_handler(
             "snapshot_exec_command": cfg.snapshots.snapshot_exec_command
         },
         "upstreams": upstreams
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectContextQuery {
+    token: Option<String>,
+    files: Option<String>,
+}
+
+async fn api_project_context_handler(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Query(query): Query<ProjectContextQuery>,
+) -> Response {
+    if let Err((code, msg)) = check_security(&state, &headers, query.token.as_deref()) {
+        return (code, msg).into_response();
+    }
+    let requested: Vec<String> = query
+        .files
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let payload = crate::tools::session::collect_project_context(&state.ctx, &requested);
+    Json(json!({
+        "ok": true,
+        "root": payload.root,
+        "rules": payload.rules,
+        "session": payload.session
     }))
     .into_response()
 }

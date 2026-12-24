@@ -56,6 +56,8 @@ export interface BridgeSettings {
   bm25Routing: boolean;
   bm25TopK: number;
   deferLargeUpstreams: boolean;
+  enableProjectRules: boolean;
+  projectRuleFiles: string[];
   autoAttachLargeResults: boolean;
   largeResultThreshold: number;
   showInlineChip: boolean;
@@ -89,6 +91,8 @@ export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
   bm25Routing: false,
   bm25TopK: 15,
   deferLargeUpstreams: true,
+  enableProjectRules: true,
+  projectRuleFiles: ['AGENTS.md'],
   autoAttachLargeResults: true,
   largeResultThreshold: 12000,
   showInlineChip: true,
@@ -98,6 +102,36 @@ export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
   customInstructions: '',
   customInstructionsEveryNRounds: 0,
 };
+
+export const PROJECT_RULE_FILE_OPTIONS = [
+  'AGENTS.md',
+  'GEMINI.md',
+  'CLAUDE.md',
+  'RULE.md',
+  'SKILL.md',
+] as const;
+
+export interface ProjectRuleEntry {
+  name: string;
+  content: string;
+  truncated?: boolean;
+}
+
+export interface SessionStatusInfo {
+  has_summary: boolean;
+  summary_title?: string | null;
+  summary_updated_at?: string | null;
+  has_progress: boolean;
+  progress_count: number;
+}
+
+export interface ProjectContextResponse {
+  ok: boolean;
+  root?: string;
+  rules?: ProjectRuleEntry[];
+  session?: SessionStatusInfo;
+  error?: string;
+}
 
 export const HIGH_RISK_TOOLS = new Set([
   'exec_command',
@@ -268,6 +302,7 @@ export type RuntimeRequest =
   | { type: 'ANIMA_SET_TURN_SUMMARY'; turnId: string; summary: string }
   | { type: 'ANIMA_CLEAR_SNAPSHOTS' }
   | { type: 'ANIMA_GET_SNAPSHOT_CONFIG' }
+  | { type: 'ANIMA_GET_PROJECT_CONTEXT'; files?: string[] }
   | {
       type: 'ANIMA_UPDATE_SNAPSHOT_CONFIG';
       enabled?: boolean;

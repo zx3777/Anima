@@ -1,4 +1,4 @@
-import type { AnimaTool } from './types.ts';
+import type { AnimaTool, ProjectContextResponse, ProjectRuleEntry, SessionStatusInfo } from './types.ts';
 
 function formatCompactSignature(tool: AnimaTool): string {
   const schema = tool.inputSchema ?? {};
@@ -61,9 +61,33 @@ export function appendPeriodicReminder(
 
 export const DEFER_UPSTREAM_THRESHOLD = 15;
 
+export function formatProjectRulesBlock(rules?: ProjectRuleEntry[]): string {
+  if (!rules || rules.length === 0) return '';
+  const parts: string[] = ['<anima_project_rules>'];
+  for (const r of rules) {
+    const body = r.content?.trim() ?? '';
+    if (!body) continue;
+    const suffix = r.truncated ? ' (truncated at 16 KB; use read_file for full text)' : '';
+    parts.push(`### ${r.name}${suffix}`, body, '');
+  }
+  if (parts.length === 1) return '';
+  parts[parts.length - 1] = '</anima_project_rules>';
+  return parts.join('\n');
+}
+
+export function formatSessionHintLine(session?: SessionStatusInfo | null): string {
+  if (!session?.has_summary) return '';
+  const meta: string[] = [];
+  if (session.summary_updated_at) meta.push(session.summary_updated_at);
+  if (session.summary_title) meta.push(`"${session.summary_title}"`);
+  const detail = meta.length > 0 ? ` (${meta.join(' | ')})` : '';
+  return `Saved session summary available${detail}: call load_session() to resume prior work if requested.`;
+}
+
 export interface BuildInstructionsOptions {
   deferLargeUpstreams?: boolean;
   deferThreshold?: number;
+  projectContext?: ProjectContextResponse | null;
 }
 
 export function buildAnimaInstructions(
@@ -130,6 +154,16 @@ export function buildAnimaInstructions(
         `- ${up} (${count} tools): call search_tools with {"upstream": "${up}", "query": "..."} or {"names": ["${up}.<tool>", ...]}`,
       );
     }
+  }
+
+  const projectRulesBlock = formatProjectRulesBlock(options?.projectContext?.rules);
+  if (projectRulesBlock) {
+    header.push('', projectRulesBlock);
+  }
+
+  const sessionHint = formatSessionHintLine(options?.projectContext?.session);
+  if (sessionHint) {
+    header.push('', sessionHint);
   }
 
   const customBlock = formatCustomRulesBlock(customInstructions);
