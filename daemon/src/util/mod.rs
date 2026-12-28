@@ -73,11 +73,11 @@ fn decode_utf16_body(
     body: &[u8],
     from_bytes: fn([u8; 2]) -> u16,
 ) -> Result<String, TextDecodeError> {
-    let chunks = body.chunks_exact(2);
-    if !chunks.remainder().is_empty() {
+    let (chunks, remainder) = body.as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err(TextDecodeError::InvalidEncoding);
     }
-    let units: Vec<u16> = chunks.map(|c| from_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = chunks.iter().copied().map(from_bytes).collect();
     if units.iter().take(4096).any(|&u| u == 0) {
         return Err(TextDecodeError::Binary);
     }
