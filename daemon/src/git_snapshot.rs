@@ -321,14 +321,17 @@ fn find_nested_git_repos(parent_root: &Path) -> Vec<(PathBuf, PathBuf)> {
 }
 
 fn dir_size_exceeds(root: &Path, max_bytes: u64, max_entries: usize) -> bool {
+    if max_bytes == 0 && max_entries == 0 {
+        return false;
+    }
     let mut total: u64 = 0;
     let mut visited: usize = 0;
     for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
         visited += 1;
-        if visited > max_entries {
+        if max_entries > 0 && visited > max_entries {
             return true;
         }
-        if entry.file_type().is_file() {
+        if max_bytes > 0 && entry.file_type().is_file() {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
@@ -505,7 +508,10 @@ async fn ensure_shadow_repo(
     let _lock = repo_lock.lock().await;
     let objects_dir = shadow_dir.join("objects");
     let mut created_fresh = false;
-    if objects_dir.is_dir() && dir_size_exceeds(&objects_dir, max_object_bytes, max_walk_entries) {
+    if (max_object_bytes > 0 || max_walk_entries > 0)
+        && objects_dir.is_dir()
+        && dir_size_exceeds(&objects_dir, max_object_bytes, max_walk_entries)
+    {
         remove_dir_all_force(shadow_dir);
     }
 
@@ -764,8 +770,16 @@ impl GitSnapshotSession {
             Duration::from_millis(snap_cfg.exec_snapshot_cold_timeout_ms.clamp(500, 120_000))
                 .max(timeout);
         let compression = snap_cfg.exec_snapshot_compression.min(9);
-        let max_object_bytes = snap_cfg.exec_shadow_max_bytes.max(1024 * 1024);
-        let max_walk_entries = snap_cfg.exec_shadow_max_objects.max(256);
+        let max_object_bytes = if snap_cfg.exec_shadow_max_bytes == 0 {
+            0
+        } else {
+            snap_cfg.exec_shadow_max_bytes.max(1024 * 1024)
+        };
+        let max_walk_entries = if snap_cfg.exec_shadow_max_objects == 0 {
+            0
+        } else {
+            snap_cfg.exec_shadow_max_objects.max(256)
+        };
         let reuse_index = snap_cfg.exec_snapshot_reuse_index;
         let respect_autocrlf = snap_cfg.exec_snapshot_respect_autocrlf;
 
@@ -1122,5 +1136,25 @@ mod tests {
 
         drop(_locked);
         remove_dir_all_force(&base);
+    }
+
+    #[test]
+    fn dir_size_exceeds_supports_zero_caps() {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("anima_dir_cap_{id}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.bin"), vec![1u8; 200]).unwrap();
+        fs::write(dir.join("b.bin"), vec![2u8; 200]).unwrap();
+
+        assert!(!dir_size_exceeds(&dir, 0, 0));
+        assert!(!dir_size_exceeds(&dir, 0, 10));
+        assert!(dir_size_exceeds(&dir, 0, 2));
+        assert!(!dir_size_exceeds(&dir, 500, 0));
+        assert!(dir_size_exceeds(&dir, 300, 0));
+
+        remove_dir_all_force(&dir);
     }
 }
