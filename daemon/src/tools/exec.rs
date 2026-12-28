@@ -18,7 +18,7 @@ const MAX_STDIN_BYTES: usize = 1024 * 1024;
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![ToolDefinition {
         name: "exec_command".to_string(),
-        description: "Run a stateless command with sandboxed cwd, blocked-pattern guard, timeout process-group kill, and bounded stdout/stderr.".to_string(),
+        description: "Run a stateless command with sandboxed cwd, blocked-pattern guard, timeout process-group kill, and bounded stdout/stderr. Pass args to bypass /bin/sh and cmd.exe when arguments have quotes/special chars (omit for shell pipes or .cmd); use stdin for multi-line scripts (e.g. command='python', args=['-X', 'utf8', '-']).".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
