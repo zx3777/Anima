@@ -18,12 +18,12 @@ const MAX_STDIN_BYTES: usize = 1024 * 1024;
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![ToolDefinition {
         name: "exec_command".to_string(),
-        description: "Run a stateless command with sandboxed cwd, blocked-pattern guard, timeout process-group kill, and bounded stdout/stderr. Pass args to bypass /bin/sh and cmd.exe when arguments have quotes/special chars (omit for shell pipes or .cmd); use stdin for multi-line scripts (e.g. command='python', args=['-X', 'utf8', '-']).".to_string(),
+        description: "Run a stateless command with sandboxed cwd, blocked-pattern guard, timeout process-group kill, and bounded stdout/stderr; timeout_ms (default 30000, max 120000). Pass args to bypass /bin/sh and cmd.exe when arguments have quotes/special chars (omit for shell pipes/&& or .bat/.cmd); use stdin for multi-line scripts (e.g. command='python', args=['-X', 'utf8', '-']).".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "Shell command line (when args omitted) or executable name (when args provided)." },
-                "args": { "type": "array", "items": { "type": "string" }, "description": "Optional argument array (bypasses /bin/sh and cmd.exe; prefer when arguments contain quotes or special chars; omit for shell pipes/redirects or .cmd/.bat scripts)." },
+                "args": { "type": "array", "items": { "type": "string" }, "description": "Optional argument array (bypasses /bin/sh and cmd.exe; prefer when arguments contain quotes or special chars; omit for shell pipes/&&/redirects or .bat/.cmd scripts)." },
                 "stdin": { "type": "string", "description": "Optional UTF-8 text piped to stdin (e.g. command='python', args=['-X', 'utf8', '-'] for multi-line scripts)." },
                 "cwd": { "type": "string", "description": "Working directory inside allowed_roots (defaults to primary allowed root)." },
                 "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional environment variables." },
