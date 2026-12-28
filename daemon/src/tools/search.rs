@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::registry::ToolDefinition;
 use crate::tools::{ToolContext, ToolOutput};
-use crate::util::{portable_rel_path, truncate_head_tail};
+use crate::util::{decode_text_bytes, portable_rel_path, truncate_head_tail};
 
 const DEFAULT_MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MIN_SEARCH_FILE_BYTES: u64 = 1024;
@@ -230,10 +230,7 @@ fn run_parallel_search(params: ParallelSearchParams) -> ParallelSearchOutcome {
                 skipped_large_files.lock().unwrap().push(display_path);
                 return WalkState::Continue;
             }
-            if bytes.iter().take(8192).any(|&b| b == 0) {
-                return WalkState::Continue;
-            }
-            let Ok(content) = String::from_utf8(bytes) else {
+            let Ok(content) = decode_text_bytes(bytes) else {
                 return WalkState::Continue;
             };
 
@@ -569,5 +566,33 @@ mod tests {
         assert_eq!(outcome.hits[0].line_no, 1);
         assert_eq!(outcome.hits[1].display_path, "b.rs");
         assert_eq!(outcome.hits[1].line_no, 2);
+    }
+
+    #[test]
+    fn parallel_search_reads_utf16_bom_logs_and_skips_binary() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+
+        let mut utf16_bytes = vec![0xFF, 0xFE];
+        for unit in "info ok\r\n错误 target_hit\r\n".encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(root.join("ps.log"), utf16_bytes).unwrap();
+        fs::write(root.join("raw.bin"), b"target_hit\x00binary").unwrap();
+
+        let re = Regex::new("target_hit").unwrap();
+        let outcome = run_parallel_search(ParallelSearchParams {
+            root: root.clone(),
+            roots: vec![root],
+            re,
+            glob_re: None,
+            max_results: 50,
+            context_lines: 0,
+            max_file_bytes: 1024 * 1024,
+        });
+
+        assert_eq!(outcome.hits.len(), 1);
+        assert_eq!(outcome.hits[0].display_path, "ps.log");
+        assert_eq!(outcome.hits[0].line_no, 2);
     }
 }

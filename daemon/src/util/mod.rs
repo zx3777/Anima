@@ -60,9 +60,51 @@ pub fn truncate_head_tail(s: &str, max_bytes: usize) -> (String, bool) {
     (out, true)
 }
 
+/// Errors returned by [`decode_text_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextDecodeError {
+    /// Raw bytes contain a NUL byte/code unit and are treated as binary.
+    Binary,
+    /// Bytes are neither valid UTF-8 nor valid UTF-16 (with BOM).
+    InvalidEncoding,
+}
+
+fn decode_utf16_body(
+    body: &[u8],
+    from_bytes: fn([u8; 2]) -> u16,
+) -> Result<String, TextDecodeError> {
+    let chunks = body.chunks_exact(2);
+    if !chunks.remainder().is_empty() {
+        return Err(TextDecodeError::InvalidEncoding);
+    }
+    let units: Vec<u16> = chunks.map(|c| from_bytes([c[0], c[1]])).collect();
+    if units.iter().take(4096).any(|&u| u == 0) {
+        return Err(TextDecodeError::Binary);
+    }
+    String::from_utf16(&units).map_err(|_| TextDecodeError::InvalidEncoding)
+}
+
+/// Decodes raw file bytes into UTF-8 text.
+///
+/// Supports UTF-16 LE BOM (`FF FE`, e.g. PowerShell 5.1 redirection),
+/// UTF-16 BE BOM (`FE FF`), and plain UTF-8. Rejects binary files containing
+/// NUL bytes/code units in the first 8 KiB.
+pub fn decode_text_bytes(bytes: Vec<u8>) -> Result<String, TextDecodeError> {
+    if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16_body(body, u16::from_le_bytes);
+    }
+    if let Some(body) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16_body(body, u16::from_be_bytes);
+    }
+    if bytes.iter().take(8192).any(|&b| b == 0) {
+        return Err(TextDecodeError::Binary);
+    }
+    String::from_utf8(bytes).map_err(|_| TextDecodeError::InvalidEncoding)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{portable_rel_path, truncate_head_tail};
+    use super::{decode_text_bytes, portable_rel_path, truncate_head_tail, TextDecodeError};
     use std::path::Path;
 
     #[test]
@@ -95,5 +137,47 @@ mod tests {
         assert!(truncated.contains("[truncated"));
         assert!(truncated.starts_with("中文"));
         assert!(truncated.ends_with("测试"));
+    }
+
+    #[test]
+    fn decode_text_bytes_supports_utf8_and_utf16_boms() {
+        let plain = b"hello\nworld".to_vec();
+        assert_eq!(decode_text_bytes(plain), Ok("hello\nworld".to_string()));
+
+        let sample = "日志 line1\r\nline2";
+        let mut le = vec![0xFF, 0xFE];
+        for unit in sample.encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_text_bytes(le), Ok(sample.to_string()));
+
+        let mut be = vec![0xFE, 0xFF];
+        for unit in sample.encode_utf16() {
+            be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(decode_text_bytes(be), Ok(sample.to_string()));
+    }
+
+    #[test]
+    fn decode_text_bytes_rejects_binary_and_malformed_inputs() {
+        assert_eq!(
+            decode_text_bytes(vec![0x00, 0x01, 0x02]),
+            Err(TextDecodeError::Binary)
+        );
+        // UTF-32 LE BOM starts with FF FE 00 00 -> rejected as binary NUL unit.
+        assert_eq!(
+            decode_text_bytes(vec![0xFF, 0xFE, 0x00, 0x00, 0x41, 0x00]),
+            Err(TextDecodeError::Binary)
+        );
+        // Odd byte count after UTF-16 LE BOM.
+        assert_eq!(
+            decode_text_bytes(vec![0xFF, 0xFE, 0x41]),
+            Err(TextDecodeError::InvalidEncoding)
+        );
+        // Invalid UTF-8 bytes without NUL.
+        assert_eq!(
+            decode_text_bytes(vec![0xC3, 0x28]),
+            Err(TextDecodeError::InvalidEncoding)
+        );
     }
 }

@@ -10,7 +10,9 @@ use walkdir::WalkDir;
 
 use crate::registry::ToolDefinition;
 use crate::tools::{ToolContext, ToolOutput};
-use crate::util::{atomic_write, portable_rel_path, truncate_head_tail};
+use crate::util::{
+    atomic_write, decode_text_bytes, portable_rel_path, truncate_head_tail, TextDecodeError,
+};
 
 const MAX_READ_FILES_BATCH: usize = 20;
 const MAX_BATCH_EDITS: usize = 30;
@@ -193,17 +195,15 @@ fn read_resolved_file(
 
     let bytes = fs::read(resolved)
         .map_err(|err| format!("failed to read {}: {err}", resolved.display()))?;
+    let byte_len = bytes.len();
 
-    if bytes.iter().take(8192).any(|&b| b == 0) {
-        return Err(format!(
-            "refusing to read binary file ({} bytes): {}",
-            bytes.len(),
-            resolved.display()
-        ));
-    }
-
-    let text = String::from_utf8(bytes)
-        .map_err(|_| format!("file is not valid UTF-8: {}", resolved.display()))?;
+    let display = resolved.display();
+    let text = decode_text_bytes(bytes).map_err(|err| match err {
+        TextDecodeError::Binary => {
+            format!("refusing to read binary file ({byte_len} bytes): {display}")
+        }
+        TextDecodeError::InvalidEncoding => format!("file is not valid UTF-8/UTF-16: {display}"),
+    })?;
 
     let lines: Vec<&str> = text.lines().collect();
     let total_lines = lines.len();
@@ -1472,5 +1472,25 @@ mod tests {
         let (updated, mode) = apply_edit_operation(orig, Path::new("t.txt"), &spec).unwrap();
         assert_eq!(mode, MatchMode::Exact);
         assert_eq!(updated, "a\r\nline1\r\nline2\r\nb\r\n");
+    }
+
+    #[test]
+    fn read_resolved_file_decodes_utf16_le_bom_and_rejects_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let utf16_path = dir.path().join("log.txt");
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "第一行\r\nsecond line".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&utf16_path, bytes).unwrap();
+
+        let out = read_resolved_file(&utf16_path, None, None, 4096).unwrap();
+        assert!(out.contains("lines 1-2 of 2"));
+        assert!(out.contains("第一行\nsecond line"));
+
+        let bin_path = dir.path().join("bin.dat");
+        fs::write(&bin_path, [0x7F, b'E', b'L', b'F', 0x00, 0x02]).unwrap();
+        let err = read_resolved_file(&bin_path, None, None, 4096).unwrap_err();
+        assert!(err.contains("refusing to read binary file"));
     }
 }

@@ -5,13 +5,15 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::git_snapshot::GitSnapshotSession;
 use crate::registry::ToolDefinition;
 use crate::tools::{ToolContext, ToolOutput};
 use crate::util::truncate_head_tail;
+
+const MAX_STDIN_BYTES: usize = 1024 * 1024;
 
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![ToolDefinition {
@@ -21,7 +23,8 @@ pub fn definitions() -> Vec<ToolDefinition> {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "Shell command line (when args omitted) or executable name (when args provided)." },
-                "args": { "type": "array", "items": { "type": "string" }, "description": "Optional argument array (bypasses /bin/sh)." },
+                "args": { "type": "array", "items": { "type": "string" }, "description": "Optional argument array (bypasses /bin/sh and cmd.exe; prefer when arguments contain quotes or special chars; omit for shell pipes/redirects or .cmd/.bat scripts)." },
+                "stdin": { "type": "string", "description": "Optional UTF-8 text piped to stdin (e.g. command='python', args=['-X', 'utf8', '-'] for multi-line scripts)." },
                 "cwd": { "type": "string", "description": "Working directory inside allowed_roots (defaults to primary allowed root)." },
                 "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional environment variables." },
                 "timeout_ms": { "type": "integer", "minimum": 100, "description": "Timeout in milliseconds (clamped to config.exec.max_timeout_ms)." }
@@ -36,6 +39,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
 struct ExecCommandArgs {
     command: String,
     args: Option<Vec<String>>,
+    stdin: Option<String>,
     cwd: Option<String>,
     env: Option<HashMap<String, String>>,
     timeout_ms: Option<u64>,
@@ -53,6 +57,18 @@ pub async fn exec_command(ctx: &ToolContext, args: Value) -> Result<ToolOutput> 
         _ => params.command.clone(),
     };
     ctx.command_guard.check(&check_line)?;
+
+    if let Some(stdin_text) = params.stdin.as_deref() {
+        if stdin_text.len() > MAX_STDIN_BYTES {
+            return Ok(ToolOutput::err(format!(
+                "stdin exceeds maximum allowed size ({MAX_STDIN_BYTES} bytes, got {})",
+                stdin_text.len()
+            )));
+        }
+        if !stdin_text.is_empty() {
+            ctx.command_guard.check(stdin_text)?;
+        }
+    }
 
     let cwd_raw = match params.cwd {
         Some(c) => c,
@@ -74,14 +90,19 @@ pub async fn exec_command(ctx: &ToolContext, args: Value) -> Result<ToolOutput> 
         .unwrap_or(exec_cfg.default_timeout_ms)
         .clamp(100, exec_cfg.max_timeout_ms);
 
-    let git_snap = GitSnapshotSession::prepare_before(ctx, &cwd, &check_line).await;
+    let snap_command_line = if params.stdin.is_some() {
+        format!("{check_line}\n<stdin>")
+    } else {
+        check_line
+    };
+    let git_snap = GitSnapshotSession::prepare_before(ctx, &cwd, &snap_command_line).await;
 
     let result = run_command_with_pgroup(
         &params.command,
         params.args.as_deref(),
         &cwd,
         params.env.as_ref(),
-        None,
+        params.stdin.as_deref().map(str::as_bytes),
         Duration::from_millis(timeout_ms),
         exec_cfg.max_output_bytes,
     )
@@ -212,13 +233,15 @@ pub async fn run_command_with_pgroup(
         .with_context(|| format!("failed to spawn command '{program_or_shell_cmd}'"))?;
     let pid = child.id();
 
-    if let Some(payload) = stdin_payload {
-        if let Some(mut stdin) = child.stdin.take() {
-            use tokio::io::AsyncWriteExt;
-            let _ = stdin.write_all(payload).await;
-            let _ = stdin.shutdown().await;
-        }
-    }
+    let stdin_task = stdin_payload.and_then(|payload| {
+        let payload_owned = payload.to_vec();
+        child.stdin.take().map(|mut stdin| {
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&payload_owned).await;
+                let _ = stdin.shutdown().await;
+            })
+        })
+    });
 
     let mut stdout_pipe = child.stdout.take().unwrap();
     let mut stderr_pipe = child.stderr.take().unwrap();
@@ -261,6 +284,18 @@ pub async fn run_command_with_pgroup(
         }
     };
 
+    if let Some(task) = stdin_task {
+        if timed_out {
+            task.abort();
+        } else {
+            let abort_handle = task.abort_handle();
+            let waited = tokio::time::timeout(Duration::from_secs(2), task).await;
+            if waited.is_err() {
+                abort_handle.abort();
+            }
+        }
+    }
+
     let stdout_bytes = tokio::time::timeout(Duration::from_secs(2), stdout_task)
         .await
         .ok()
@@ -283,4 +318,71 @@ pub async fn run_command_with_pgroup(
         stdout,
         stderr,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn definition_exposes_stdin_property() {
+        let defs = definitions();
+        assert_eq!(defs.len(), 1);
+        let props = defs[0].input_schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("stdin"));
+        let args_desc = props["args"]["description"].as_str().unwrap();
+        assert!(args_desc.contains("cmd.exe"));
+    }
+
+    #[tokio::test]
+    async fn run_command_pipes_utf8_stdin_without_shell_escaping() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let python = "python";
+        #[cfg(not(windows))]
+        let python = "python3";
+
+        let args = vec!["-X".to_string(), "utf8".to_string(), "-".to_string()];
+        let script = "msg = '中文 & | \"ok\"'\nprint(msg)\n";
+        let res = run_command_with_pgroup(
+            python,
+            Some(&args),
+            dir.path(),
+            None,
+            Some(script.as_bytes()),
+            Duration::from_secs(10),
+            4096,
+        )
+        .await
+        .unwrap();
+
+        assert!(!res.timed_out);
+        assert_eq!(res.exit_code, Some(0));
+        assert_eq!(res.stdout.trim(), "中文 & | \"ok\"");
+    }
+
+    #[tokio::test]
+    async fn run_command_does_not_deadlock_when_child_ignores_large_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let python = "python";
+        #[cfg(not(windows))]
+        let python = "python3";
+
+        let args = vec!["-c".to_string(), "import time; time.sleep(5)".to_string()];
+        let large_stdin = vec![b'x'; 256 * 1024];
+        let res = run_command_with_pgroup(
+            python,
+            Some(&args),
+            dir.path(),
+            None,
+            Some(&large_stdin),
+            Duration::from_millis(300),
+            4096,
+        )
+        .await
+        .unwrap();
+
+        assert!(res.timed_out);
+    }
 }
