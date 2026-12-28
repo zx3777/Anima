@@ -161,20 +161,35 @@ function readLiveTextExcluding(node: Node): string {
   return chunks.join('\n');
 }
 
+const thoughtTextCache = new WeakMap<Element, { rawText: string; result: string }>();
+
 /**
  * Extracts visible assistant message text while stripping collapsible thought/reasoning
  * panels on the live DOM so layout-aware `innerText` newlines stay intact.
+ * Uses a `WeakMap` keyed by `node.textContent` (no reflow) so unchanged messages in
+ * long conversations never trigger repeated synchronous `innerText` layout reflows.
  */
 export function readTextExcludingThoughts(node: Element): string {
+  const rawText = node.textContent;
+  if (typeof rawText === 'string') {
+    const cached = thoughtTextCache.get(node);
+    if (cached && cached.rawText === rawText) {
+      return cached.result;
+    }
+  }
+
   const hasThoughtChild =
     typeof (node as HTMLElement).querySelector === 'function' &&
     Boolean(node.querySelector(THOUGHT_BLOCK_SELECTOR));
 
-  if (!hasThoughtChild) {
-    return (node as HTMLElement).innerText || node.textContent || '';
-  }
+  const result = hasThoughtChild
+    ? readLiveTextExcluding(node)
+    : (node as HTMLElement).innerText || node.textContent || '';
 
-  return readLiveTextExcluding(node);
+  if (typeof rawText === 'string') {
+    thoughtTextCache.set(node, { rawText, result });
+  }
+  return result;
 }
 
 export async function pollUntil(

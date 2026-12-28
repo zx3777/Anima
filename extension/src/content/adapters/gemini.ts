@@ -115,11 +115,13 @@ function isGeminiStopButtonElement(btn: Element): boolean {
   return Boolean(btn.querySelector('.stop-icon, [fonticon="stop"], [data-mat-icon-name="stop"]'));
 }
 
+const GEMINI_STOP_CANDIDATE_SELECTOR =
+  'button.stop-button, .stop-icon, [fonticon="stop"], [data-mat-icon-name="stop"]';
+
 function findGeminiComposerButton(role: 'send' | 'stop'): HTMLButtonElement | null {
   let root = findGeminiInput()?.closest(GEMINI_COMPOSER_ROOT_SELECTOR);
   while (root) {
     for (const btn of root.querySelectorAll('button')) {
-      if (!isElementVisible(btn) || btn.getClientRects().length === 0) continue;
       const buttonRole = isGeminiStopButtonElement(btn)
         ? 'stop'
         : classifyGeminiButtonIconOrLabel(
@@ -127,7 +129,8 @@ function findGeminiComposerButton(role: 'send' | 'stop'): HTMLButtonElement | nu
             btn.getAttribute('aria-label') ?? btn.getAttribute('mattooltip') ?? '',
             btn.className,
           );
-      if (buttonRole === role) return btn;
+      if (buttonRole !== role) continue;
+      if (isElementVisible(btn) && btn.getClientRects().length > 0) return btn;
     }
     root = root.parentElement?.closest(GEMINI_COMPOSER_ROOT_SELECTOR);
   }
@@ -136,12 +139,13 @@ function findGeminiComposerButton(role: 'send' | 'stop'): HTMLButtonElement | nu
 
 function isGeminiGeneratingNow(): boolean {
   if (findGeminiComposerButton('stop')) return true;
-  return Array.from(document.querySelectorAll('button')).some(
-    btn =>
-      isElementVisible(btn) &&
-      btn.getClientRects().length > 0 &&
-      (btn.classList.contains('stop-button') || isGeminiStopButtonElement(btn)),
-  );
+  for (const el of document.querySelectorAll(GEMINI_STOP_CANDIDATE_SELECTOR)) {
+    const btn = el.tagName === 'BUTTON' ? el : el.closest('button');
+    if (btn && isElementVisible(btn) && btn.getClientRects().length > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const GEMINI_INLINE_ANCHOR_SELECTORS = [

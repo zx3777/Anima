@@ -1144,9 +1144,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
       inlineChipRef.current = new InlineChipController();
     }
     try {
+      const showChip = settingsRef.current.showInlineChip;
       inlineChipRef.current.sync({
-        enabled: settingsRef.current.showInlineChip,
-        anchor: adapter.getInlineAnchor(),
+        enabled: showChip,
+        anchor: showChip ? adapter.getInlineAnchor() : null,
         status: snapshot.status,
         enabledCount: enabledTools.size,
         totalCount: snapshot.counts.total,
@@ -1178,14 +1179,12 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
     };
   }, []);
 
-  // Batch DOM mutations. The timer also checks the context when the page is idle.
-  // Fall back to setTimeout while the tab is hidden/occluded because Chromium
-  // pauses requestAnimationFrame when another window covers the browser.
+  // Coalesce DOM mutations so streaming tokens and long-conversation reflows never
+  // spin the main thread at 60Hz, and ignore mutations inside Anima's own UI hosts.
+  // Uses setTimeout rather than requestAnimationFrame so hidden/occluded tabs keep working.
   useEffect(() => {
-    let frame: number | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const scan = () => {
-      frame = undefined;
       timer = undefined;
       if (!isActive()) return;
       try {
@@ -1199,34 +1198,29 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
         // Keep observer alive across transient anchor errors
       }
     };
-    const scheduleScan = () => {
-      if (document.hidden) {
-        if (frame !== undefined) {
-          cancelAnimationFrame(frame);
-          frame = undefined;
+    const scheduleScan = (delayMs?: number) => {
+      if (timer !== undefined) return;
+      const wait = delayMs ?? (document.hidden ? 250 : 150);
+      timer = setTimeout(scan, wait);
+    };
+    const isAnimaOwnedNode = (node: Node | null): boolean => {
+      const el =
+        node && node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node?.parentElement;
+      if (!el || typeof el.closest !== 'function') return false;
+      return Boolean(el.closest('#anima-bridge-shadow-host, #anima-inline-chip-host'));
+    };
+    const onMutations = (records: MutationRecord[]) => {
+      for (const rec of records) {
+        if (!isAnimaOwnedNode(rec.target)) {
+          scheduleScan();
+          return;
         }
-        timer ??= setTimeout(scan, 100);
-        return;
       }
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
-      frame ??= requestAnimationFrame(scan);
     };
     const onVisibility = () => {
-      if (!isActive()) return;
-      if (document.hidden && frame !== undefined) {
-        cancelAnimationFrame(frame);
-        frame = undefined;
-        timer ??= setTimeout(scan, 100);
-      } else if (!document.hidden && timer !== undefined) {
-        clearTimeout(timer);
-        timer = undefined;
-        frame ??= requestAnimationFrame(scan);
-      }
+      if (isActive()) scheduleScan(100);
     };
-    const observer = new MutationObserver(scheduleScan);
+    const observer = new MutationObserver(onMutations);
     observer.observe(document.documentElement, {
       childList: true,
       subtree: true,
@@ -1235,12 +1229,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ adapter, isActive, onThemeChan
     document.addEventListener('visibilitychange', onVisibility);
     const interval = setInterval(() => {
       if (isActive()) scheduleScan();
-    }, 600);
+    }, 1000);
     return () => {
       observer.disconnect();
       document.removeEventListener('visibilitychange', onVisibility);
       clearInterval(interval);
-      if (frame !== undefined) cancelAnimationFrame(frame);
       if (timer !== undefined) clearTimeout(timer);
     };
   }, [isActive, scanDomCalls, syncInlineChip]);

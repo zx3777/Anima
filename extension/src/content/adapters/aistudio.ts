@@ -128,6 +128,22 @@ function isSendButton(btn: HTMLButtonElement): boolean {
   return Boolean(btn.closest('ms-run-button, run-button'));
 }
 
+const AISTUDIO_CHAT_COMPOSER_SELECTOR =
+  '.prompt-box-container, ms-prompt-box, .prompt-input-wrapper, ms-run-button, run-button';
+
+const AISTUDIO_STOP_CANDIDATE_SELECTOR = [
+  'button.stop-button',
+  'button.stoppable',
+  'button.stop-generating',
+  'ms-run-button button',
+  'run-button button',
+  'button[aria-label*="stop" i]',
+  'button[aria-label*="cancel" i]',
+  'button[aria-label*="停止"]',
+  'button[aria-label*="中止"]',
+  'button[aria-label*="detener" i]',
+].join(', ');
+
 function findAiStudioSendButton(): HTMLButtonElement | null {
   const scope: ParentNode = isAiStudioAppsRoute()
     ? (document.querySelector(APPS_COMPOSER_SELECTOR) ?? document)
@@ -143,22 +159,28 @@ function findAiStudioSendButton(): HTMLButtonElement | null {
   ];
   for (const sel of preferred) {
     for (const btn of scope.querySelectorAll<HTMLButtonElement>(sel)) {
-      if (isElementVisible(btn) && isSendButton(btn)) return btn;
+      if (isSendButton(btn) && isElementVisible(btn)) return btn;
     }
   }
   for (const btn of scope.querySelectorAll<HTMLButtonElement>('button')) {
-    if (isElementVisible(btn) && isSendButton(btn)) return btn;
+    if (isSendButton(btn) && isElementVisible(btn)) return btn;
   }
   return null;
 }
 
 function isAiStudioGenerating(): boolean {
-  const scope: ParentNode = isAiStudioAppsRoute()
-    ? (document.querySelector(APPS_COMPOSER_SELECTOR) ?? document)
-    : document;
+  const composerScope = isAiStudioAppsRoute()
+    ? document.querySelector(APPS_COMPOSER_SELECTOR)
+    : document.querySelector(AISTUDIO_CHAT_COMPOSER_SELECTOR);
 
-  for (const btn of scope.querySelectorAll<HTMLButtonElement>('button')) {
-    if (isElementVisible(btn) && isStopButton(btn)) return true;
+  if (composerScope) {
+    for (const btn of composerScope.querySelectorAll<HTMLButtonElement>('button')) {
+      if (isStopButton(btn) && isElementVisible(btn)) return true;
+    }
+  }
+
+  for (const btn of document.querySelectorAll<HTMLButtonElement>(AISTUDIO_STOP_CANDIDATE_SELECTOR)) {
+    if (isStopButton(btn) && isElementVisible(btn)) return true;
   }
   return false;
 }
