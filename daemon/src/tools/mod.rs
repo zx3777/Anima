@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use crate::audit::AuditLogger;
-use crate::config::AnimaConfig;
+use crate::config::{AnimaConfig, ExecConfig};
 use crate::grants::GrantManager;
 use crate::registry::{ToolDefinition, ToolLookup, ToolRegistry};
 use crate::sandbox::{CommandGuard, PathSandbox};
@@ -121,10 +121,14 @@ impl ToolContext {
 }
 
 pub fn builtin_definitions() -> Vec<ToolDefinition> {
+    builtin_definitions_for(&ExecConfig::default())
+}
+
+pub fn builtin_definitions_for(exec_cfg: &ExecConfig) -> Vec<ToolDefinition> {
     let mut defs = Vec::new();
     defs.extend(fs::definitions());
     defs.extend(search::definitions());
-    defs.extend(exec::definitions());
+    defs.extend(exec::definitions_for(exec_cfg));
     defs.extend(forge::definitions());
     defs.extend(capability::definitions());
     defs.extend(snapshots::definitions());

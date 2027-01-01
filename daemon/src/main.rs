@@ -16,7 +16,7 @@ use anima::process;
 use anima::registry::ToolRegistry;
 use anima::sandbox::PathSandbox;
 use anima::service::{install_service, status_service, uninstall_service};
-use anima::tools::builtin_definitions;
+use anima::tools::builtin_definitions_for;
 
 const LONG_ABOUT: &str = "\
 Anima is a local-first Model Context Protocol (MCP) daemon. It opens your
@@ -501,7 +501,7 @@ async fn main() -> Result<()> {
                 );
             }
 
-            let reg = ToolRegistry::new(builtin_definitions());
+            let reg = ToolRegistry::new(builtin_definitions_for(&cfg.exec));
             let summary =
                 reg.reload_from_dir(&tools_dir_path(&home_dir), &cfg.forge.allowed_runtimes);
             let (b, d, _) = reg.counts_detailed();
@@ -514,7 +514,7 @@ async fn main() -> Result<()> {
             ToolsCommands::List { home } => {
                 let home_dir = resolve_home(home.as_deref())?;
                 let cfg = load_or_init(&home_dir, &[])?;
-                let reg = ToolRegistry::new(builtin_definitions());
+                let reg = ToolRegistry::new(builtin_definitions_for(&cfg.exec));
                 let summary =
                     reg.reload_from_dir(&tools_dir_path(&home_dir), &cfg.forge.allowed_runtimes);
                 println!("Built-in tools:");

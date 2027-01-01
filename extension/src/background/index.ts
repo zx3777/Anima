@@ -23,6 +23,9 @@ const SETTINGS_KEY = 'anima.bridge.settings';
 const ENABLED_TOOLS_KEY = 'anima.bridge.enabledTools';
 const KNOWN_TOOLS_KEY = 'anima.bridge.knownTools';
 const KEEPALIVE_ALARM = 'anima-sw-keepalive';
+const DEFAULT_TOOL_RPC_TIMEOUT_MS = 120_000;
+const TOOL_RPC_TIMEOUT_BUFFER_MS = 30_000;
+const MAX_JS_TIMER_MS = 2_147_483_647;
 
 let settings: BridgeSettings = { ...DEFAULT_BRIDGE_SETTINGS };
 let client: McpTransportClient | null = null;
@@ -38,6 +41,32 @@ let snapshot: DaemonSnapshot = {
   hotLoadedNames: [],
   pendingGrants: [],
 };
+
+function readPositiveNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.trunc(value)
+    : 0;
+}
+
+function resolveToolRpcTimeoutMs(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+): number {
+  const toolDef = snapshot.tools.find(t => t.name === toolName);
+  const props = toolDef?.inputSchema?.properties;
+  const timeoutProp =
+    props && typeof props === 'object'
+      ? (props as Record<string, unknown>).timeout_ms
+      : undefined;
+  const schemaMaxMs =
+    timeoutProp && typeof timeoutProp === 'object'
+      ? readPositiveNumber((timeoutProp as Record<string, unknown>).maximum)
+      : 0;
+  const requestedMs = readPositiveNumber(args?.timeout_ms);
+  const effectiveMs = schemaMaxMs > 0 ? schemaMaxMs : requestedMs;
+  const baseMs = Math.max(DEFAULT_TOOL_RPC_TIMEOUT_MS, effectiveMs);
+  return Math.min(baseMs + TOOL_RPC_TIMEOUT_BUFFER_MS, MAX_JS_TIMER_MS);
+}
 
 function computeHttpBaseUrl(transportUrl: string): string {
   const u = new URL(transportUrl);
@@ -377,7 +406,8 @@ async function handleMessage(msg: RuntimeRequest): Promise<unknown> {
         throw new Error('Not connected to Anima daemon');
       }
       const meta = msg.turn ? { turn_id: msg.turn.turn_id, turn_round: msg.turn.turn_round } : undefined;
-      const res = await client.callTool(msg.name, msg.arguments, undefined, meta);
+      const rpcTimeoutMs = resolveToolRpcTimeoutMs(msg.name, msg.arguments);
+      const res = await client.callTool(msg.name, msg.arguments, rpcTimeoutMs, meta);
       const text = (res.content ?? [])
         .map(c => c.text ?? JSON.stringify(c))
         .join('\n');

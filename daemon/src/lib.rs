@@ -24,7 +24,7 @@ use mcp::{build_router, GatewayState, McpDispatcher};
 use registry::{spawn_tools_watcher, ToolRegistry};
 use sandbox::{CommandGuard, PathSandbox};
 use snapshots::SnapshotStore;
-use tools::{builtin_definitions, ToolContext};
+use tools::{builtin_definitions_for, ToolContext};
 use upstream::UpstreamManager;
 
 pub struct DaemonRuntime {
@@ -52,7 +52,7 @@ pub fn build_runtime(home: &Path, config: AnimaConfig, watch_tools: bool) -> Res
     let command_guard = Arc::new(CommandGuard::new(
         &config.security.blocked_command_patterns,
     )?);
-    let registry = ToolRegistry::new(builtin_definitions());
+    let registry = ToolRegistry::new(builtin_definitions_for(&config.exec));
     let upstream_manager = Arc::new(UpstreamManager::new());
     let grants = GrantManager::new();
     let audit = AuditLogger::new(&logs_dir);

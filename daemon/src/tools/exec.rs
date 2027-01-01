@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+use crate::config::ExecConfig;
 use crate::git_snapshot::GitSnapshotSession;
 use crate::registry::ToolDefinition;
 use crate::tools::{ToolContext, ToolOutput};
@@ -15,10 +16,23 @@ use crate::util::truncate_head_tail;
 
 const MAX_STDIN_BYTES: usize = 1024 * 1024;
 
+pub fn description_for(exec_cfg: &ExecConfig) -> String {
+    let max_ms = exec_cfg.max_timeout_ms.max(100);
+    let default_ms = exec_cfg.default_timeout_ms.clamp(100, max_ms);
+    format!(
+        "Run a stateless command with sandboxed cwd, blocked-pattern guard, timeout process-group kill, and bounded stdout/stderr; timeout_ms (default {default_ms}, max {max_ms}). Pass args to bypass /bin/sh and cmd.exe when arguments have quotes/special chars (omit for shell pipes/&& or .bat/.cmd); use stdin for multi-line scripts (e.g. command='python', args=['-X', 'utf8', '-'])."
+    )
+}
+
 pub fn definitions() -> Vec<ToolDefinition> {
+    definitions_for(&ExecConfig::default())
+}
+
+pub fn definitions_for(exec_cfg: &ExecConfig) -> Vec<ToolDefinition> {
+    let max_ms = exec_cfg.max_timeout_ms.max(100);
     vec![ToolDefinition {
         name: "exec_command".to_string(),
-        description: "Run a stateless command with sandboxed cwd, blocked-pattern guard, timeout process-group kill, and bounded stdout/stderr; timeout_ms (default 30000, max 120000). Pass args to bypass /bin/sh and cmd.exe when arguments have quotes/special chars (omit for shell pipes/&& or .bat/.cmd); use stdin for multi-line scripts (e.g. command='python', args=['-X', 'utf8', '-']).".to_string(),
+        description: description_for(exec_cfg),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -27,7 +41,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
                 "stdin": { "type": "string", "description": "Optional UTF-8 text piped to stdin (e.g. command='python', args=['-X', 'utf8', '-'] for multi-line scripts)." },
                 "cwd": { "type": "string", "description": "Working directory inside allowed_roots (defaults to primary allowed root)." },
                 "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional environment variables." },
-                "timeout_ms": { "type": "integer", "minimum": 100, "description": "Timeout in milliseconds (clamped to config.exec.max_timeout_ms)." }
+                "timeout_ms": { "type": "integer", "minimum": 100, "maximum": max_ms, "description": "Timeout in milliseconds (clamped to config.exec.max_timeout_ms)." }
             },
             "required": ["command"],
             "additionalProperties": false
@@ -85,10 +99,11 @@ pub async fn exec_command(ctx: &ToolContext, args: Value) -> Result<ToolOutput> 
     let cfg_snapshot = ctx.config_snapshot();
     let exec_cfg = cfg_snapshot.exec;
     let snap_cfg = cfg_snapshot.snapshots;
+    let max_timeout_ms = exec_cfg.max_timeout_ms.max(100);
     let timeout_ms = params
         .timeout_ms
         .unwrap_or(exec_cfg.default_timeout_ms)
-        .clamp(100, exec_cfg.max_timeout_ms);
+        .clamp(100, max_timeout_ms);
 
     let snap_command_line = if params.stdin.is_some() {
         format!("{check_line}\n<stdin>")
@@ -332,6 +347,29 @@ mod tests {
         assert!(props.contains_key("stdin"));
         let args_desc = props["args"]["description"].as_str().unwrap();
         assert!(args_desc.contains("cmd.exe"));
+    }
+
+    #[test]
+    fn definitions_for_reflects_custom_exec_timeouts() {
+        let cfg = ExecConfig {
+            default_timeout_ms: 45_000,
+            max_timeout_ms: 300_000,
+            max_output_bytes: 65_536,
+        };
+        let defs = definitions_for(&cfg);
+        assert!(defs[0].description.contains("default 45000, max 300000"));
+        let max_val = &defs[0].input_schema["properties"]["timeout_ms"]["maximum"];
+        assert_eq!(max_val.as_u64(), Some(300_000));
+
+        let low_cfg = ExecConfig {
+            default_timeout_ms: 500_000,
+            max_timeout_ms: 50,
+            max_output_bytes: 65_536,
+        };
+        let low_defs = definitions_for(&low_cfg);
+        assert!(low_defs[0].description.contains("default 100, max 100"));
+        let low_max = &low_defs[0].input_schema["properties"]["timeout_ms"]["maximum"];
+        assert_eq!(low_max.as_u64(), Some(100));
     }
 
     #[tokio::test]
